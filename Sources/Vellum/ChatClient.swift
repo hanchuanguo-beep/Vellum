@@ -222,6 +222,7 @@ private final class CommandRunner: @unchecked Sendable {
         try? input.fileHandleForWriting.close()
 
         let box = OutputBox()
+        let errorBox = OutputBox()
         let group = DispatchGroup()
         group.enter()
         output.fileHandleForReading.readabilityHandler = { handle in
@@ -233,6 +234,16 @@ private final class CommandRunner: @unchecked Sendable {
                 box.append(chunk)
             }
         }
+        group.enter()
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                group.leave()
+            } else {
+                errorBox.append(chunk)
+            }
+        }
         let deadline = Date().addingTimeInterval(60)
         while process.isRunning, Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
@@ -241,9 +252,8 @@ private final class CommandRunner: @unchecked Sendable {
         _ = group.wait(timeout: .now() + 2)
         let text = box.string()
         if process.terminationStatus != 0, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let detail = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ChatFailure.command(detail?.isEmpty == false ? detail! : "命令没有完成。")
+            let detail = errorBox.string().trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ChatFailure.command(detail.isEmpty ? "命令没有完成。" : detail)
         }
         return text
     }

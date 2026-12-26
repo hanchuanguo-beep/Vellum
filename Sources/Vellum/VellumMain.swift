@@ -151,7 +151,7 @@ struct SettingsView: View {
                             }
                             .labelsHidden()
                             .frame(width: 240)
-                            .onChange(of: model.commandID) { _, newValue in
+                            .onChange(of: model.commandID) { newValue in
                                 model.chooseCommand(newValue)
                             }
                         }
