@@ -65,6 +65,27 @@ final class PolicyTests: XCTestCase {
         )
     }
 
+    func testAntigravityJSONKeepsOnlyTheReply() {
+        let raw = #"{"conversation_id":"x","status":"SUCCESS","response":"OK\n","duration_seconds":1,"usage":{"input_tokens":1}}"#
+        XCTAssertEqual(CLIRegistry.text(from: raw, mode: .jsonLines), "OK")
+    }
+
+    func testJSONLinesKeepEachReply() {
+        let raw = """
+        {"type":"message","content":"分段一"}
+        {"type":"message","content":"分段二"}
+        """
+        XCTAssertEqual(CLIRegistry.text(from: raw, mode: .jsonLines), "分段一\n分段二")
+    }
+
+    func testAnotherToolsPathIsNotUsedForAntigravity() {
+        let invocation = CLIRegistry.command(id: "agy", prompt: "hi", path: "/usr/bin/false")
+        let name = invocation.map { URL(fileURLWithPath: $0.path).lastPathComponent }
+        XCTAssertEqual(name, "agy")
+        XCTAssertFalse(invocation?.path.hasSuffix("/false") ?? true)
+        XCTAssertEqual(invocation?.arguments.first, "--sandbox")
+    }
+
     func testSpeechLanguage() {
         XCTAssertEqual(TextPolicy.speechLanguage(for: "apple"), "en-US")
         XCTAssertEqual(TextPolicy.speechLanguage(for: "向量数据库"), "zh-CN")

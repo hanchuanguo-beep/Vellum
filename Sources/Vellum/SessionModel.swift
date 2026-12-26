@@ -46,6 +46,7 @@ final class SessionModel: ObservableObject {
     @Published var typedKey = ""
     @Published var keyStatus = ""
     @Published var testState = ""
+    @Published var isTesting = false
 
     var onPresent: (() -> Void)?
 
@@ -190,16 +191,26 @@ final class SessionModel: ObservableObject {
             KeychainStore.save(typed)
             typedKey = ""
         }
-        let defaults = UserDefaults.standard
-        defaults.set(endpoint, forKey: "vellum.endpoint")
-        defaults.set(modelID, forKey: "vellum.modelID")
-        defaults.set(targetLanguage, forKey: "vellum.targetLanguage")
-        defaults.set(commandID, forKey: "vellum.commandID")
-        defaults.set(commandPath, forKey: "vellum.commandPath")
-        defaults.set(useCommand, forKey: "vellum.useCommand")
-        defaults.set(paused, forKey: "vellum.paused")
+        persist()
         refreshKeyStatus()
         testState = "已保存"
+    }
+
+    func setLanguage(_ value: String) {
+        targetLanguage = value
+        persist()
+    }
+
+    func setUseCommand(_ value: Bool) {
+        useCommand = value
+        testState = ""
+        persist()
+    }
+
+    func setPaused(_ value: Bool) {
+        paused = value
+        UserDefaults.standard.set(value, forKey: "vellum.paused")
+        if value { dismiss() }
     }
 
     func refreshCommands() {
@@ -211,10 +222,15 @@ final class SessionModel: ObservableObject {
 
     func chooseCommand(_ id: String) {
         commandID = id
-        if id != "custom", let item = installedCommands.first(where: { $0.id == id }), let path = item.path {
+        if id == "custom" {
+            // The typed path stays until the user replaces it.
+        } else if let item = installedCommands.first(where: { $0.id == id }), let path = item.path {
             commandPath = path
+        } else {
+            commandPath = ""
         }
         testState = ""
+        persist()
     }
 
     func useVaultKey() {
@@ -235,17 +251,21 @@ final class SessionModel: ObservableObject {
     }
 
     func testConnection() {
-        testState = "正在试一次连接…"
-        let settings = currentSettings(maxTokens: 16)
+        guard !isTesting else { return }
+        isTesting = true
+        testState = useCommand ? "正在问这个命令，通常要十几秒。" : "正在试接口…"
+        let settings = currentSettings(maxTokens: 32)
         Task { @MainActor in
+            defer { self.isTesting = false }
             do {
                 var text = ""
-                let messages = [ChatMessage(role: "user", content: "Reply with the single word OK.")]
+                let messages = [ChatMessage(role: "user", content: "Reply with exactly OK.")]
                 for try await piece in ChatClient.stream(messages, settings: settings) {
                     text += piece
-                    if text.count > 40 { break }
+                    if text.count > 80 { break }
                 }
-                self.testState = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "没有返回内容" : "已连通"
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.testState = clean.isEmpty ? "没有返回内容" : "已连通"
             } catch {
                 self.testState = (error as? LocalizedError)?.errorDescription ?? "没有连通"
             }
@@ -334,6 +354,17 @@ final class SessionModel: ObservableObject {
             }
         }
         return list
+    }
+
+    private func persist() {
+        let defaults = UserDefaults.standard
+        defaults.set(endpoint, forKey: "vellum.endpoint")
+        defaults.set(modelID, forKey: "vellum.modelID")
+        defaults.set(targetLanguage, forKey: "vellum.targetLanguage")
+        defaults.set(commandID, forKey: "vellum.commandID")
+        defaults.set(commandPath, forKey: "vellum.commandPath")
+        defaults.set(useCommand, forKey: "vellum.useCommand")
+        defaults.set(paused, forKey: "vellum.paused")
     }
 
     private func currentSettings(maxTokens: Int) -> ChatSettings {

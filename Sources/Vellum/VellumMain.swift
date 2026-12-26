@@ -39,17 +39,23 @@ final class AppRuntime: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         if let settingsWindow {
             settingsWindow.makeKeyAndOrderFront(nil)
+            settingsWindow.orderFrontRegardless()
             return
         }
         let host = NSHostingController(rootView: SettingsView(model: model))
         let window = NSWindow(contentViewController: host)
         window.title = "Vellum"
-        window.styleMask = [.titled, .closable, .miniaturizable]
-        window.setContentSize(NSSize(width: 560, height: 640))
+        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = NSColor(calibratedRed: 0.973, green: 0.957, blue: 0.929, alpha: 1)
+        window.setContentSize(NSSize(width: 460, height: 560))
         window.center()
         window.isReleasedWhenClosed = false
         settingsWindow = window
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
     }
 }
 
@@ -92,129 +98,222 @@ struct MenuContent: View {
 struct SettingsView: View {
     @ObservedObject var model: SessionModel
 
+    private var readyCommands: [CLICommand] {
+        model.installedCommands.filter { $0.id != "custom" && $0.isInstalled }
+    }
+
+    private var missingCommandNames: String {
+        model.installedCommands
+            .filter { $0.id != "custom" && !$0.isInstalled }
+            .map(\.name)
+            .joined(separator: "、")
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Vellum")
-                            .font(.system(size: 30, weight: .semibold, design: .serif))
-                        Text("把选中的内容留在眼前，马上读懂。")
-                            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Vellum")
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .foregroundStyle(Ink.ink)
+                    Text(AXIsProcessTrusted()
+                         ? "选中文字后，旁边会出现翻译、解释和发音。"
+                         : "还不能读取其他应用里的文字。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Ink.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !AXIsProcessTrusted() {
+                        QuietButton(title: "打开辅助功能", prominent: true) { openAccessibilitySettings() }
                     }
-                    Spacer()
-                    Text(AXIsProcessTrusted() ? "已准备好" : "需要辅助功能")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(AXIsProcessTrusted() ? Color.green : Color.orange)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.quaternary, in: Capsule())
                 }
 
-                SettingsSection(title: "使用偏好", subtitle: "这些选项只保存在本机。") {
-                    LabeledContent("翻译成") {
-                        Picker("翻译成", selection: $model.targetLanguage) {
-                            Text("中文").tag("中文")
-                            Text("English").tag("English")
-                            Text("日本語").tag("日本語")
-                        }
-                        .labelsHidden()
-                        .frame(width: 140)
-                    }
-                    Toggle("暂停自动划词", isOn: $model.paused)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("翻译成")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Ink.brass)
                     HStack(spacing: 8) {
-                        Image(systemName: AXIsProcessTrusted() ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(AXIsProcessTrusted() ? Color.green : Color.orange)
-                        Text(AXIsProcessTrusted() ? "可以读取其他应用里的选中文字。" : "打开辅助功能后才能读取其他应用里的选中文字。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if !AXIsProcessTrusted() {
-                            Button("打开设置") { openAccessibilitySettings() }
+                        ForEach(["中文", "English", "日本語"], id: \.self) { language in
+                            choiceChip(language, selected: model.targetLanguage == language) {
+                                model.setLanguage(language)
+                            }
                         }
+                        Spacer(minLength: 0)
+                        Button(model.paused ? "继续划词" : "暂停划词") {
+                            model.setPaused(!model.paused)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Ink.ink)
                     }
                 }
 
-                SettingsSection(title: "回答来源", subtitle: "API 和本机 CLI 二选一，切换后立即生效。") {
-                    Picker("回答来源", selection: $model.useCommand) {
-                        Text("DeepSeek API").tag(false)
-                        Text("本机 CLI").tag(true)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("谁来回答")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Ink.brass)
+                    HStack(spacing: 8) {
+                        choiceChip("DeepSeek", selected: !model.useCommand) { model.setUseCommand(false) }
+                        choiceChip("本机命令", selected: model.useCommand) { model.setUseCommand(true) }
                     }
-                    .pickerStyle(.segmented)
-
                     if model.useCommand {
-                        LabeledContent("命令") {
-                            Picker("命令", selection: $model.commandID) {
-                                ForEach(model.installedCommands) { item in
-                                    Text(item.isInstalled ? item.name : "\(item.name)（未安装）").tag(item.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 240)
-                            .onChange(of: model.commandID) { newValue in
-                                model.chooseCommand(newValue)
-                            }
-                        }
-                        TextField("命令完整路径（自定义时填写）", text: $model.commandPath)
-                            .textFieldStyle(.roundedBorder)
-                        Text("Vellum 使用一次性无界面调用，不会接入你终端里最近的会话。选中文字作为提示传入，CLI 自己负责登录和计费。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button("保存设置") { model.saveSettings() }
-                            Button("重新扫描") { model.refreshCommands() }
-                            Button("测试当前命令") { model.testConnection() }
-                            Spacer()
-                        }
+                        commandList
                     } else {
-                        Text(model.keyStatus)
-                            .font(.callout.weight(.medium))
-                        TextField("接口地址", text: $model.endpoint)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("模型 ID", text: $model.modelID)
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("自己的密钥（可留空）", text: $model.typedKey)
-                            .textFieldStyle(.roundedBorder)
-                        Text("留空就使用保险库里的 DeepSeek。新密钥只保存到这台 Mac 的钥匙串。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button("保存") { model.saveSettings() }
-                            Button("改回保险库") { model.useVaultKey() }
-                            Button("测试连接") { model.testConnection() }
-                            Spacer()
-                        }
-                    }
-                    if !model.testState.isEmpty {
-                        Text(model.testState)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        apiFields
                     }
                 }
             }
-            .padding(26)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.top, 36)
+            .padding(.bottom, 24)
+            .frame(width: 460, alignment: .topLeading)
         }
-        .background(Color(NSColor.windowBackgroundColor))
-        .frame(minWidth: 560, minHeight: 620)
+        .background(Ink.paper)
+        .environment(\.colorScheme, .light)
     }
-}
 
-private struct SettingsSection<Content: View>: View {
-    let title: String
-    let subtitle: String
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+    private var commandList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(readyCommands) { item in
+                commandRow(item)
             }
-            content
+            if !missingCommandNames.isEmpty {
+                Text(missingCommandNames + " 没有安装")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Ink.mute)
+            }
+            if model.commandID == "custom" {
+                TextField("命令的完整路径", text: $model.commandPath)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onSubmit { model.chooseCommand("custom") }
+            } else {
+                Button("使用其他命令") { model.chooseCommand("custom") }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Ink.ink)
+            }
+            Text("每次只问这一句，不接着终端里的上一轮。命令自己负责登录。")
+                .font(.system(size: 12))
+                .foregroundStyle(Ink.mute)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                QuietButton(title: model.isTesting ? "正在问…" : "试一次", prominent: true) {
+                    model.testConnection()
+                }
+                .disabled(model.isTesting)
+                Button("重新查找") { model.refreshCommands() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Ink.ink)
+                Spacer(minLength: 0)
+            }
+            if !model.testState.isEmpty {
+                Text(model.testState)
+                    .font(.system(size: 13))
+                    .foregroundStyle(model.testState == "已连通" ? Ink.brass : (model.testState.hasPrefix("正在") ? Ink.mute : Ink.warn))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.quaternary))
+    }
+
+    private var apiFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(model.keyStatus)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Ink.ink)
+            paperField("接口地址", text: $model.endpoint)
+            paperField("模型", text: $model.modelID)
+            SecureField("自己的密钥，留空就用保险库", text: $model.typedKey)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            Text("新密钥只留在这台 Mac 的钥匙串里。")
+                .font(.system(size: 12))
+                .foregroundStyle(Ink.mute)
+            HStack(spacing: 8) {
+                QuietButton(title: "保存", prominent: true) { model.saveSettings() }
+                Button("改回保险库") { model.useVaultKey() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Ink.ink)
+                QuietButton(title: model.isTesting ? "正在试…" : "试一次", prominent: false) {
+                    model.testConnection()
+                }
+                .disabled(model.isTesting)
+            }
+            if !model.testState.isEmpty {
+                Text(model.testState)
+                    .font(.system(size: 13))
+                    .foregroundStyle(model.testState == "已连通" || model.testState == "已保存" ? Ink.brass : (model.testState.hasPrefix("正在") ? Ink.mute : Ink.warn))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func commandRow(_ item: CLICommand) -> some View {
+        let usable = item.isInstalled || item.id == "custom"
+        let selected = model.commandID == item.id && usable
+        return Button {
+            guard usable else { return }
+            model.chooseCommand(item.id)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(usable ? Ink.ink : Ink.mute)
+                    Text(rowDetail(item))
+                        .font(.system(size: 11))
+                        .foregroundStyle(Ink.mute)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Text(selected ? "使用中" : (usable ? "可选" : "没有"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(selected ? Ink.brass : Ink.mute)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.white.opacity(selected ? 0.62 : 0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(selected ? Ink.brass : Ink.line, lineWidth: selected ? 1.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!usable)
+    }
+
+    private func rowDetail(_ item: CLICommand) -> String {
+        if item.id == "custom" { return "把提示交给你自己的程序" }
+        if item.isInstalled, let path = item.path { return path }
+        return "这台电脑上没有"
+    }
+
+    private func choiceChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(selected ? Color(red: 0.98, green: 0.96, blue: 0.92) : Ink.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(selected ? Ink.brass : Color.black.opacity(0.045), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func paperField(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }

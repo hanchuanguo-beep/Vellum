@@ -245,16 +245,24 @@ private final class CommandRunner: @unchecked Sendable {
                 errorBox.append(chunk)
             }
         }
-        let deadline = Date().addingTimeInterval(60)
+        let deadline = Date().addingTimeInterval(120)
         while process.isRunning, Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
-        if process.isRunning { process.terminate() }
+        if process.isRunning {
+            process.terminate()
+            let killAfter = Date().addingTimeInterval(2)
+            while process.isRunning, Date() < killAfter {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
         _ = group.wait(timeout: .now() + 2)
         let text = box.string()
         if process.terminationStatus != 0, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let detail = errorBox.string().trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ChatFailure.command(detail.isEmpty ? "命令没有完成。" : detail)
+            let brief = detail.count > 280 ? String(detail.prefix(280)) : detail
+            throw ChatFailure.command(brief.isEmpty ? "命令没有完成。" : brief)
         }
         return text
     }

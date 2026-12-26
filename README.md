@@ -17,10 +17,10 @@ open ./build/Vellum.app
 
 快捷键 `⌘⇧L` 会再读一次当前选区。
 
-默认使用保险库里的 DeepSeek，密钥不会写进项目。设置里可以改目标语言、模型，或改回自己的密钥。
+第一次打开时，如果这台 Mac 上有 Antigravity（`agy`），就用它回答。没有的话，用保险库里的 DeepSeek。密钥不会写进项目。
 
-## 本机 CLI
+## 本机命令
 
-设置里的“回答来源”可以切到“本机 CLI”。Vellum 会扫描 `agy`、`codex`、`claude`、`copilot` 和 `opencode`，为每个工具使用一次性的无界面调用。当前这台 Mac 还能识别 ChatGPT.app 内置的 Codex CLI，调用时会使用 `codex exec --json`、只读沙盒和临时会话，不会接入终端里的最近对话。
+设置里可以在 DeepSeek 和本机命令之间切换。Vellum 会查找 `agy`、`codex`、`claude`、`copilot` 和 `opencode`，也包括 `~/.gemini/bin` 里的 Antigravity，以及 ChatGPT 自带的 Codex。每次只问当前这句，不接着终端里的上一轮。没有安装的命令不能选中，也不会拿别的程序的路径去顶替。
 
 如果使用自定义程序，选择“自定义命令”并填写可执行文件完整路径。程序会从标准输入收到包含角色、选中文字和上下文的提示，标准输出会显示在结果卡片里。

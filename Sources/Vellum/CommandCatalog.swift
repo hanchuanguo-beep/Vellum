@@ -82,7 +82,7 @@ enum CLIRegistry {
             guard let path, FileManager.default.isExecutableFile(atPath: path) else { return nil }
             return (path, [], prompt)
         }
-        guard let executable = path ?? resolve(executable: definition.executable) else { return nil }
+        guard let executable = executable(for: definition, explicitPath: path) else { return nil }
         let arguments: [String]
         switch id {
         case "agy":
@@ -106,22 +106,44 @@ enum CLIRegistry {
         return definitions.first(where: { $0.id != "custom" && $0.executable.lowercased() == name })?.id
     }
 
+    /// A saved path is only used when it is that tool's own program.
+    /// Otherwise a previous Antigravity path would be launched with another tool's flags.
+    static func executable(for definition: CLICommand, explicitPath: String?) -> String? {
+        if definition.id == "custom" {
+            guard let explicitPath, FileManager.default.isExecutableFile(atPath: explicitPath) else { return nil }
+            return explicitPath
+        }
+        if let explicitPath, FileManager.default.isExecutableFile(atPath: explicitPath) {
+            let name = URL(fileURLWithPath: explicitPath).lastPathComponent
+            if name == definition.executable { return explicitPath }
+        }
+        return resolve(executable: definition.executable)
+    }
+
     static func text(from raw: String, mode: CLICommand.OutputMode) -> String {
         guard mode == .jsonLines else { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if let data = raw.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data) {
-            var direct: [String] = []
-            collectText(object, into: &direct)
-            if !direct.isEmpty { return direct.joined().trimmingCharacters(in: .whitespacesAndNewlines) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let response = responseText(in: trimmed) { return response }
+        var pieces: [String] = []
+        for line in trimmed.split(whereSeparator: \.isNewline) {
+            guard let response = responseText(in: String(line)) else { continue }
+            pieces.append(response)
+        }
+        if !pieces.isEmpty { return pieces.joined(separator: "\n") }
+        return trimmed
+    }
+
+    private static func responseText(in raw: String) -> String? {
+        guard let data = raw.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let response = object["response"] as? String {
+            let text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
         }
         var pieces: [String] = []
-        for line in raw.split(whereSeparator: \.isNewline) {
-            guard let data = String(line).data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) else { continue }
-            collectText(object, into: &pieces)
-        }
-        let result = pieces.joined()
-        return (result.isEmpty ? raw : result).trimmingCharacters(in: .whitespacesAndNewlines)
+        collectText(object, into: &pieces)
+        let text = pieces.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     private static func collectText(_ value: Any, into pieces: inout [String]) {
