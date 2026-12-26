@@ -18,6 +18,7 @@ struct ChatSettings: Equatable {
     var modelID: String
     var apiKey: String
     var useCommand: Bool
+    var commandID: String
     var commandPath: String
     var maxTokens: Int
 }
@@ -106,16 +107,29 @@ enum ChatClient {
         settings: ChatSettings,
         continuation: AsyncThrowingStream<String, Error>.Continuation
     ) async throws {
-        let path = settings.commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { throw ChatFailure.command("还没有填写命令。") }
-        guard FileManager.default.isExecutableFile(atPath: path) else {
-            throw ChatFailure.command("找不到这个命令。")
-        }
         let prompt = messages.map { "\($0.role):\n\($0.content)" }.joined(separator: "\n\n")
-        let text = try await Task.detached(priority: .userInitiated) {
-            try CommandRunner().run(path: path, prompt: prompt)
-        }.value
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitPath = settings.commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = explicitPath.isEmpty ? nil : explicitPath
+        let commandID = settings.commandID == "custom" && !explicitPath.isEmpty
+            ? (CLIRegistry.inferredID(for: explicitPath) ?? settings.commandID)
+            : settings.commandID
+        guard let invocation = CLIRegistry.command(id: commandID, prompt: prompt, path: path) else {
+            if !explicitPath.isEmpty && !FileManager.default.isExecutableFile(atPath: explicitPath) {
+                throw ChatFailure.command("找不到这个命令。")
+            }
+            throw ChatFailure.command("没有找到可用的命令行工具。请先在设置里安装或选择正确的命令。")
+        }
+        let runner = CommandRunner()
+        let work = Task.detached(priority: .userInitiated) {
+            try runner.run(path: invocation.path, arguments: invocation.arguments, stdin: invocation.stdin)
+        }
+        let text = try await withTaskCancellationHandler(operation: {
+            try await work.value
+        }, onCancel: {
+            runner.cancel()
+        })
+        let mode = CLIRegistry.definitions.first(where: { $0.id == commandID })?.outputMode ?? .plain
+        let trimmed = CLIRegistry.text(from: text, mode: mode)
         guard !trimmed.isEmpty else { throw ChatFailure.empty }
         continuation.yield(trimmed)
     }
@@ -162,18 +176,49 @@ private final class OutputBox: @unchecked Sendable {
 }
 
 private final class CommandRunner: @unchecked Sendable {
-    func run(path: String, prompt: String) throws -> String {
+    private let lock = NSLock()
+    private var process: Process?
+
+    func cancel() {
+        lock.lock()
+        let running = process
+        lock.unlock()
+        if running?.isRunning == true { running?.terminate() }
+    }
+
+    func run(path: String, arguments: [String], stdin: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = []
+        process.arguments = arguments
         process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        var environment = ProcessInfo.processInfo.environment
+        let knownPath = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            NSHomeDirectory() + "/.local/bin",
+            NSHomeDirectory() + "/.npm-global/bin",
+            NSHomeDirectory() + "/.cargo/bin"
+        ].joined(separator: ":")
+        environment["PATH"] = knownPath + ":" + (environment["PATH"] ?? "")
+        process.environment = environment
         let input = Pipe()
         let output = Pipe()
+        let errors = Pipe()
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = Pipe()
+        process.standardError = errors
         try process.run()
-        input.fileHandleForWriting.write(Data(prompt.utf8))
+        lock.lock()
+        self.process = process
+        lock.unlock()
+        defer {
+            lock.lock()
+            self.process = nil
+            lock.unlock()
+        }
+        if !stdin.isEmpty { input.fileHandleForWriting.write(Data(stdin.utf8)) }
         try? input.fileHandleForWriting.close()
 
         let box = OutputBox()
@@ -196,7 +241,9 @@ private final class CommandRunner: @unchecked Sendable {
         _ = group.wait(timeout: .now() + 2)
         let text = box.string()
         if process.terminationStatus != 0, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw ChatFailure.command("命令没有完成。")
+            let detail = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ChatFailure.command(detail?.isEmpty == false ? detail! : "命令没有完成。")
         }
         return text
     }

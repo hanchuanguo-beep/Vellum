@@ -6,7 +6,7 @@ enum OverlayMetrics {
         switch phase {
         case .idle: return NSSize(width: 1, height: 1)
         case .bar: return NSSize(width: 348, height: 52)
-        case .card: return NSSize(width: 420, height: 392)
+        case .card: return NSSize(width: 420, height: 280)
         case .permission: return NSSize(width: 340, height: 176)
         case .notice: return NSSize(width: 280, height: 64)
         }
@@ -173,8 +173,9 @@ struct CardView: View {
             Text(model.selectedText)
                 .font(.system(size: 22, weight: .semibold, design: .serif))
                 .foregroundStyle(Ink.ink)
-                .lineLimit(2)
-                .padding(.top, 12)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.top, 10)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if model.answer.isEmpty && model.isLoading && model.turns.isEmpty {
@@ -210,12 +211,15 @@ struct CardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 10)
             }
-            .frame(maxHeight: .infinity)
+            .frame(height: 108)
             Rectangle().fill(Ink.line).frame(height: 1).padding(.bottom, 10)
             HStack(spacing: 8) {
                 TextField("接着问这句", text: $model.draft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onSubmit { model.ask() }
                 Button { model.ask() } label: {
                     Image(systemName: "arrow.up")
@@ -228,7 +232,7 @@ struct CardView: View {
             }
         }
         .padding(16)
-        .frame(width: 420, height: 392, alignment: .topLeading)
+        .frame(width: 420, height: 280, alignment: .topLeading)
         .paperCard(radius: 18)
     }
 }

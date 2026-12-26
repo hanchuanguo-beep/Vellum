@@ -39,8 +39,10 @@ final class SessionModel: ObservableObject {
     @Published var endpoint = "https://api.deepseek.com"
     @Published var modelID = "deepseek-flash"
     @Published var targetLanguage = "中文"
+    @Published var commandID = "custom"
     @Published var commandPath = ""
     @Published var useCommand = false
+    @Published var installedCommands: [CLICommand] = []
     @Published var typedKey = ""
     @Published var keyStatus = ""
     @Published var testState = ""
@@ -59,15 +61,28 @@ final class SessionModel: ObservableObject {
         endpoint = defaults.string(forKey: "vellum.endpoint") ?? endpoint
         modelID = defaults.string(forKey: "vellum.modelID") ?? modelID
         targetLanguage = defaults.string(forKey: "vellum.targetLanguage") ?? targetLanguage
+        commandID = defaults.string(forKey: "vellum.commandID") ?? commandID
         commandPath = defaults.string(forKey: "vellum.commandPath") ?? ""
+        if commandID == "custom", let inferred = CLIRegistry.inferredID(for: commandPath) {
+            commandID = inferred
+        }
+        let hasSavedCommandChoice = defaults.object(forKey: "vellum.useCommand") != nil
         useCommand = defaults.bool(forKey: "vellum.useCommand")
         paused = defaults.bool(forKey: "vellum.paused")
+        refreshCommands()
+        if !hasSavedCommandChoice,
+           let codex = installedCommands.first(where: { $0.id == "codex" && $0.isInstalled }),
+           let path = codex.path {
+            useCommand = true
+            commandID = codex.id
+            commandPath = path
+        }
         refreshKeyStatus()
     }
 
     func showBar(text: String, context: String?, anchor point: NSPoint) {
         guard let clean = TextPolicy.acceptable(text) else { return }
-        if clean == selectedText, phase == .bar || phase == .card {
+        if clean == selectedText, (phase == .bar || phase == .card) {
             if phase == .bar {
                 anchor = point
                 onPresent?()
@@ -177,11 +192,27 @@ final class SessionModel: ObservableObject {
         defaults.set(endpoint, forKey: "vellum.endpoint")
         defaults.set(modelID, forKey: "vellum.modelID")
         defaults.set(targetLanguage, forKey: "vellum.targetLanguage")
+        defaults.set(commandID, forKey: "vellum.commandID")
         defaults.set(commandPath, forKey: "vellum.commandPath")
         defaults.set(useCommand, forKey: "vellum.useCommand")
         defaults.set(paused, forKey: "vellum.paused")
         refreshKeyStatus()
         testState = "已保存"
+    }
+
+    func refreshCommands() {
+        installedCommands = CLIRegistry.installed()
+        if commandID != "custom", installedCommands.first(where: { $0.id == commandID })?.isInstalled != true {
+            commandID = "custom"
+        }
+    }
+
+    func chooseCommand(_ id: String) {
+        commandID = id
+        if id != "custom", let item = installedCommands.first(where: { $0.id == id }), let path = item.path {
+            commandPath = path
+        }
+        testState = ""
     }
 
     func useVaultKey() {
@@ -309,6 +340,7 @@ final class SessionModel: ObservableObject {
             modelID: modelID,
             apiKey: KeychainStore.load() ?? VaultSecrets.deepSeekKey() ?? "",
             useCommand: useCommand,
+            commandID: commandID,
             commandPath: commandPath,
             maxTokens: maxTokens
         )
