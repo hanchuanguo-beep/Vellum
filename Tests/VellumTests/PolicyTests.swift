@@ -1,0 +1,73 @@
+import XCTest
+@testable import Vellum
+
+final class PolicyTests: XCTestCase {
+    func testAcceptsWordAndRejectsBlankOrHugeSelection() {
+        XCTAssertEqual(TextPolicy.acceptable("  索引 "), "索引")
+        XCTAssertNil(TextPolicy.acceptable("   "))
+        XCTAssertNil(TextPolicy.acceptable("..."))
+        XCTAssertNil(TextPolicy.acceptable(String(repeating: "词", count: 1501)))
+    }
+
+    func testCopyFallbackSkipsConfirmedEmptySelection() {
+        XCTAssertFalse(TextPolicy.shouldCopyFallback(
+            gesture: .drag, axText: nil, rangeLength: 0, secure: false, sourceUnchanged: true, trusted: true
+        ))
+        XCTAssertFalse(TextPolicy.shouldCopyFallback(
+            gesture: .click, axText: nil, rangeLength: nil, secure: false, sourceUnchanged: true, trusted: true
+        ))
+        XCTAssertFalse(TextPolicy.shouldCopyFallback(
+            gesture: .drag, axText: "索引", rangeLength: 2, secure: false, sourceUnchanged: true, trusted: true
+        ))
+        XCTAssertFalse(TextPolicy.shouldCopyFallback(
+            gesture: .drag, axText: nil, rangeLength: 4, secure: true, sourceUnchanged: true, trusted: true
+        ))
+        XCTAssertTrue(TextPolicy.shouldCopyFallback(
+            gesture: .drag, axText: nil, rangeLength: 4, secure: false, sourceUnchanged: true, trusted: true
+        ))
+        XCTAssertTrue(TextPolicy.shouldCopyFallback(
+            gesture: .hotkey, axText: "", rangeLength: nil, secure: false, sourceUnchanged: true, trusted: true
+        ))
+    }
+
+    func testUnchangedClipboardIsNotASelection() {
+        XCTAssertNil(TextPolicy.interpretCopy(changeBefore: 3, changeAfter: 3, copied: "KEEP"))
+        XCTAssertNil(TextPolicy.interpretCopy(changeBefore: 3, changeAfter: 5, copied: "NEW"))
+        XCTAssertEqual(TextPolicy.interpretCopy(changeBefore: 3, changeAfter: 4, copied: " FRESH "), "FRESH")
+        XCTAssertFalse(TextPolicy.shouldRestoreClipboard(changeBefore: 3, changeAfter: 5))
+        XCTAssertTrue(TextPolicy.shouldRestoreClipboard(changeBefore: 3, changeAfter: 4))
+    }
+
+    func testTranslateOmitsContextAndExplainKeepsIt() {
+        let translate = TextPolicy.userPrompt(action: .translate, selection: "索引", context: "书末索引用于查页码")
+        XCTAssertEqual(translate, "索引")
+        XCTAssertFalse(translate.contains("书末"))
+        let explain = TextPolicy.userPrompt(action: .explain, selection: "索引", context: "书末索引用于查页码")
+        XCTAssertTrue(explain.contains("书末索引用于查页码"))
+        XCTAssertTrue(explain.contains("选中文字"))
+    }
+
+    func testContextStaysOnTheMatchingLine() {
+        let raw = "数据库索引能加快查询\n翻到书末的索引"
+        XCTAssertEqual(TextPolicy.contextWindow(raw, selection: "索引"), "数据库索引能加快查询")
+        let later = "先说别的\n翻到书末的索引才能查页码"
+        XCTAssertEqual(TextPolicy.contextWindow(later, selection: "索引"), "翻到书末的索引才能查页码")
+    }
+
+    func testCompletionsURLJoinsOnce() {
+        XCTAssertEqual(
+            TextPolicy.completionsURL(from: "https://api.deepseek.com/")?.absoluteString,
+            "https://api.deepseek.com/chat/completions"
+        )
+        XCTAssertEqual(
+            TextPolicy.completionsURL(from: "https://api.deepseek.com/chat/completions")?.absoluteString,
+            "https://api.deepseek.com/chat/completions"
+        )
+    }
+
+    func testSpeechLanguage() {
+        XCTAssertEqual(TextPolicy.speechLanguage(for: "apple"), "en-US")
+        XCTAssertEqual(TextPolicy.speechLanguage(for: "向量数据库"), "zh-CN")
+        XCTAssertEqual(TextPolicy.speechLanguage(for: "インデックス"), "ja-JP")
+    }
+}

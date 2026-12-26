@@ -1,0 +1,347 @@
+import AppKit
+import AVFoundation
+import Foundation
+
+struct ReplyTurn: Identifiable, Equatable {
+    let id = UUID()
+    var question: String
+    var answer: String
+}
+
+enum StreamTarget: Equatable {
+    case primary
+    case followUp(Int)
+}
+
+@MainActor
+final class SessionModel: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case bar
+        case card
+        case permission
+        case notice
+    }
+
+    @Published var phase: Phase = .idle
+    @Published var selectedText = ""
+    @Published var contextText = ""
+    @Published var activeAction: WordAction = .explain
+    @Published var answer = ""
+    @Published var turns: [ReplyTurn] = []
+    @Published var draft = ""
+    @Published var isLoading = false
+    @Published var errorText: String?
+    @Published var notice = ""
+    @Published var paused = false
+    @Published var anchor = NSPoint(x: 80, y: 80)
+
+    @Published var endpoint = "https://api.deepseek.com"
+    @Published var modelID = "deepseek-flash"
+    @Published var targetLanguage = "中文"
+    @Published var commandPath = ""
+    @Published var useCommand = false
+    @Published var typedKey = ""
+    @Published var keyStatus = ""
+    @Published var testState = ""
+
+    var onPresent: (() -> Void)?
+
+    private var sessionID = UUID()
+    private var requestID = 0
+    private var noticeID = 0
+    private var task: Task<Void, Never>?
+    private var lastTarget: StreamTarget = .primary
+    private let speaker = Speaker()
+
+    init() {
+        let defaults = UserDefaults.standard
+        endpoint = defaults.string(forKey: "vellum.endpoint") ?? endpoint
+        modelID = defaults.string(forKey: "vellum.modelID") ?? modelID
+        targetLanguage = defaults.string(forKey: "vellum.targetLanguage") ?? targetLanguage
+        commandPath = defaults.string(forKey: "vellum.commandPath") ?? ""
+        useCommand = defaults.bool(forKey: "vellum.useCommand")
+        paused = defaults.bool(forKey: "vellum.paused")
+        refreshKeyStatus()
+    }
+
+    func showBar(text: String, context: String?, anchor point: NSPoint) {
+        guard let clean = TextPolicy.acceptable(text) else { return }
+        if clean == selectedText, phase == .bar || phase == .card {
+            if phase == .bar {
+                anchor = point
+                onPresent?()
+            }
+            return
+        }
+        stop()
+        sessionID = UUID()
+        selectedText = clean
+        contextText = context?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        answer = ""
+        turns = []
+        draft = ""
+        errorText = nil
+        anchor = point
+        phase = .bar
+        onPresent?()
+    }
+
+    func showPermission(at point: NSPoint) {
+        anchor = point
+        phase = .permission
+        onPresent?()
+    }
+
+    func showNotice(_ text: String, at point: NSPoint) {
+        notice = text
+        anchor = point
+        phase = .notice
+        noticeID += 1
+        let token = noticeID
+        onPresent?()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1600))
+            if self.noticeID == token, self.phase == .notice {
+                self.dismiss()
+            }
+        }
+    }
+
+    func dismiss() {
+        noticeID += 1
+        stop()
+        phase = .idle
+        onPresent?()
+    }
+
+    func choose(_ action: WordAction) {
+        guard TextPolicy.acceptable(selectedText) != nil else { return }
+        if action == .speak {
+            speaker.speak(selectedText)
+            return
+        }
+        stop()
+        sessionID = UUID()
+        answer = ""
+        turns = []
+        draft = ""
+        errorText = nil
+        activeAction = action
+        phase = .card
+        onPresent?()
+        stream(action: action, into: .primary)
+    }
+
+    func ask() {
+        let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty, !isLoading, TextPolicy.acceptable(selectedText) != nil else { return }
+        draft = ""
+        turns.append(ReplyTurn(question: question, answer: ""))
+        phase = .card
+        onPresent?()
+        stream(action: .explain, into: .followUp(turns.count - 1))
+    }
+
+    func retry() {
+        errorText = nil
+        phase = .card
+        onPresent?()
+        switch lastTarget {
+        case .primary:
+            answer = ""
+            stream(action: activeAction == .speak ? .explain : activeAction, into: .primary)
+        case .followUp(let index):
+            guard turns.indices.contains(index) else { return }
+            var turn = turns[index]
+            turn.answer = ""
+            turns[index] = turn
+            stream(action: .explain, into: .followUp(index))
+        }
+    }
+
+    func stop() {
+        requestID += 1
+        task?.cancel()
+        task = nil
+        isLoading = false
+    }
+
+    func saveSettings() {
+        let typed = typedKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty {
+            KeychainStore.save(typed)
+            typedKey = ""
+        }
+        let defaults = UserDefaults.standard
+        defaults.set(endpoint, forKey: "vellum.endpoint")
+        defaults.set(modelID, forKey: "vellum.modelID")
+        defaults.set(targetLanguage, forKey: "vellum.targetLanguage")
+        defaults.set(commandPath, forKey: "vellum.commandPath")
+        defaults.set(useCommand, forKey: "vellum.useCommand")
+        defaults.set(paused, forKey: "vellum.paused")
+        refreshKeyStatus()
+        testState = "已保存"
+    }
+
+    func useVaultKey() {
+        KeychainStore.clear()
+        typedKey = ""
+        refreshKeyStatus()
+        testState = "改回保险库密钥"
+    }
+
+    func refreshKeyStatus() {
+        if KeychainStore.load() != nil {
+            keyStatus = "使用你在这里保存的密钥"
+        } else if VaultSecrets.deepSeekKey() != nil {
+            keyStatus = "已接上保险库里的 DeepSeek"
+        } else {
+            keyStatus = "还没有密钥"
+        }
+    }
+
+    func testConnection() {
+        testState = "正在试一次连接…"
+        let settings = currentSettings(maxTokens: 16)
+        Task { @MainActor in
+            do {
+                var text = ""
+                let messages = [ChatMessage(role: "user", content: "Reply with the single word OK.")]
+                for try await piece in ChatClient.stream(messages, settings: settings) {
+                    text += piece
+                    if text.count > 40 { break }
+                }
+                self.testState = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "没有返回内容" : "已连通"
+            } catch {
+                self.testState = (error as? LocalizedError)?.errorDescription ?? "没有连通"
+            }
+        }
+    }
+
+    func togglePaused() {
+        paused.toggle()
+        UserDefaults.standard.set(paused, forKey: "vellum.paused")
+        if paused { dismiss() }
+    }
+
+    private func stream(action: WordAction, into target: StreamTarget) {
+        requestID += 1
+        let request = requestID
+        let session = sessionID
+        lastTarget = target
+        lastActionHolder(action)
+        isLoading = true
+        errorText = nil
+        let messages = buildMessages(action: action)
+        let settings = currentSettings(maxTokens: action == .translate ? 400 : 700)
+        task?.cancel()
+        task = Task { @MainActor in
+            var count = 0
+            do {
+                for try await piece in ChatClient.stream(messages, settings: settings) {
+                    if Task.isCancelled || self.requestID != request || self.sessionID != session { return }
+                    count += piece.count
+                    self.append(piece, to: target)
+                    if count > 4000 { break }
+                }
+                guard self.requestID == request, self.sessionID == session else { return }
+                self.isLoading = false
+                if self.visibleText(target).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.errorText = "没有返回可显示的内容。"
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.requestID == request, self.sessionID == session else { return }
+                self.isLoading = false
+                self.errorText = (error as? LocalizedError)?.errorDescription
+                    ?? (error as NSError).localizedDescription
+            }
+        }
+    }
+
+    private func lastActionHolder(_ action: WordAction) {
+        if action != .speak { activeAction = action }
+    }
+
+    private func append(_ piece: String, to target: StreamTarget) {
+        switch target {
+        case .primary:
+            answer += piece
+        case .followUp(let index):
+            guard turns.indices.contains(index) else { return }
+            var turn = turns[index]
+            turn.answer += piece
+            turns[index] = turn
+        }
+    }
+
+    private func visibleText(_ target: StreamTarget) -> String {
+        switch target {
+        case .primary:
+            return answer
+        case .followUp(let index):
+            return turns.indices.contains(index) ? turns[index].answer : ""
+        }
+    }
+
+    private func buildMessages(action: WordAction) -> [ChatMessage] {
+        var list = [
+            ChatMessage(role: "system", content: TextPolicy.systemPrompt(action: action, language: targetLanguage)),
+            ChatMessage(role: "user", content: TextPolicy.userPrompt(action: action, selection: selectedText, context: action == .translate ? nil : contextText))
+        ]
+        if !answer.isEmpty {
+            list.append(ChatMessage(role: "assistant", content: answer))
+        }
+        for turn in turns {
+            list.append(ChatMessage(role: "user", content: turn.question))
+            if !turn.answer.isEmpty {
+                list.append(ChatMessage(role: "assistant", content: turn.answer))
+            }
+        }
+        return list
+    }
+
+    private func currentSettings(maxTokens: Int) -> ChatSettings {
+        ChatSettings(
+            endpoint: endpoint,
+            modelID: modelID,
+            apiKey: KeychainStore.load() ?? VaultSecrets.deepSeekKey() ?? "",
+            useCommand: useCommand,
+            commandPath: commandPath,
+            maxTokens: maxTokens
+        )
+    }
+}
+
+@MainActor
+final class Speaker {
+    private let synthesizer = AVSpeechSynthesizer()
+
+    func speak(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        synthesizer.stopSpeaking(at: .immediate)
+        let utterance = AVSpeechUtterance(string: clean)
+        let language = TextPolicy.speechLanguage(for: clean)
+        utterance.voice = voice(language: language)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.94
+        synthesizer.speak(utterance)
+    }
+
+    private func voice(language: String) -> AVSpeechSynthesisVoice? {
+        let preferred: String
+        if language.hasPrefix("zh") { preferred = "Tingting" }
+        else if language.hasPrefix("ja") { preferred = "Kyoko" }
+        else { preferred = "Samantha" }
+        let voices = AVSpeechSynthesisVoice.speechVoices()
+        if let match = voices.first(where: { $0.language.hasPrefix(language) && $0.name.contains(preferred) && $0.quality == .premium }) {
+            return match
+        }
+        if let match = voices.first(where: { $0.language.hasPrefix(language) && $0.name.contains(preferred) }) {
+            return match
+        }
+        return voices.first { $0.language.hasPrefix(language) } ?? AVSpeechSynthesisVoice(language: language)
+    }
+}

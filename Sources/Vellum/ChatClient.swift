@@ -1,0 +1,222 @@
+import Foundation
+
+struct ChatMessage: Equatable {
+    var role: String
+    var content: String
+}
+
+enum ChatFailure: Error, Sendable {
+    case missingKey
+    case badURL
+    case status(Int, String)
+    case empty
+    case command(String)
+}
+
+struct ChatSettings: Equatable {
+    var endpoint: String
+    var modelID: String
+    var apiKey: String
+    var useCommand: Bool
+    var commandPath: String
+    var maxTokens: Int
+}
+
+enum ChatClient {
+    static func stream(_ messages: [ChatMessage], settings: ChatSettings) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    if settings.useCommand {
+                        try await streamCommand(messages, settings: settings, continuation: continuation)
+                    } else {
+                        try await streamAPI(messages, settings: settings, continuation: continuation)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private static func streamAPI(
+        _ messages: [ChatMessage],
+        settings: ChatSettings,
+        continuation: AsyncThrowingStream<String, Error>.Continuation
+    ) async throws {
+        let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw ChatFailure.missingKey }
+        guard let url = TextPolicy.completionsURL(from: settings.endpoint) else { throw ChatFailure.badURL }
+        let model = settings.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body: [String: Any] = [
+            "model": model.isEmpty ? "deepseek-flash" : model,
+            "messages": messages.map { ["role": $0.role, "content": $0.content] },
+            "stream": true,
+            "thinking": ["type": "disabled"],
+            "temperature": 0.2,
+            "max_tokens": settings.maxTokens
+        ]
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status) {
+            var data = Data()
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count >= 2000 { break }
+            }
+            throw ChatFailure.status(status, message(from: data) ?? "请求没有成功。")
+        }
+
+        var yielded = false
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            let payload: String
+            if line.hasPrefix("data:") {
+                payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("{") {
+                payload = line
+            } else {
+                continue
+            }
+            if payload == "[DONE]" { break }
+            guard let data = payload.data(using: .utf8) else { continue }
+            if let piece = textPiece(from: data) {
+                yielded = true
+                continuation.yield(piece)
+            } else if let failure = errorMessage(from: data) {
+                throw ChatFailure.status(status, failure)
+            }
+        }
+        if !yielded { throw ChatFailure.empty }
+    }
+
+    private static func streamCommand(
+        _ messages: [ChatMessage],
+        settings: ChatSettings,
+        continuation: AsyncThrowingStream<String, Error>.Continuation
+    ) async throws {
+        let path = settings.commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { throw ChatFailure.command("还没有填写命令。") }
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            throw ChatFailure.command("找不到这个命令。")
+        }
+        let prompt = messages.map { "\($0.role):\n\($0.content)" }.joined(separator: "\n\n")
+        let text = try await Task.detached(priority: .userInitiated) {
+            try CommandRunner().run(path: path, prompt: prompt)
+        }.value
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ChatFailure.empty }
+        continuation.yield(trimmed)
+    }
+
+    static func message(from data: Data) -> String? { errorMessage(from: data) }
+
+    private static func errorMessage(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let error = object["error"] as? [String: Any], let message = error["message"] as? String, !message.isEmpty {
+            return message
+        }
+        return nil
+    }
+
+    private static func textPiece(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = object["choices"] as? [[String: Any]],
+              let first = choices.first else { return nil }
+        if let delta = first["delta"] as? [String: Any], let content = delta["content"] as? String, !content.isEmpty {
+            return content
+        }
+        if let message = first["message"] as? [String: Any], let content = message["content"] as? String, !content.isEmpty {
+            return content
+        }
+        return nil
+    }
+}
+
+private final class OutputBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func string() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
+
+private final class CommandRunner: @unchecked Sendable {
+    func run(path: String, prompt: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = []
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        input.fileHandleForWriting.write(Data(prompt.utf8))
+        try? input.fileHandleForWriting.close()
+
+        let box = OutputBox()
+        let group = DispatchGroup()
+        group.enter()
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                group.leave()
+            } else {
+                box.append(chunk)
+            }
+        }
+        let deadline = Date().addingTimeInterval(60)
+        while process.isRunning, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning { process.terminate() }
+        _ = group.wait(timeout: .now() + 2)
+        let text = box.string()
+        if process.terminationStatus != 0, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ChatFailure.command("命令没有完成。")
+        }
+        return text
+    }
+}
+
+extension ChatFailure: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .missingKey:
+            return "还没有可用的 DeepSeek 密钥。"
+        case .badURL:
+            return "接口地址不对。"
+        case .status(let code, let message):
+            if code == 401 { return "密钥被拒绝了。" }
+            if code == 402 || code == 429 { return "请求太频繁，或额度不够。" }
+            return message.isEmpty ? "请求没有成功。" : message
+        case .empty:
+            return "没有返回可显示的内容。"
+        case .command(let message):
+            return message
+        }
+    }
+}

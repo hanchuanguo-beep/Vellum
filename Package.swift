@@ -2,12 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "Lexora",
+    name: "Vellum",
     platforms: [.macOS(.v13)],
     products: [
-        .executable(name: "Lexora", targets: ["Lexora"])
+        .executable(name: "Vellum", targets: ["Vellum"])
     ],
     targets: [
-        .executableTarget(name: "Lexora", path: "Sources/Lexora")
+        .executableTarget(name: "Vellum", path: "Sources/Vellum"),
+        .testTarget(name: "VellumTests", dependencies: ["Vellum"], path: "Tests/VellumTests")
     ]
 )
