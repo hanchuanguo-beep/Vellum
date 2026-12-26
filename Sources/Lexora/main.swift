@@ -4,12 +4,20 @@ import ApplicationServices
 
 @main
 struct LexoraApp: App {
-    @StateObject private var model = LexoraModel()
+    @StateObject private var model: LexoraModel
+    private let floatingToolbar: FloatingToolbarController
+
+    init() {
+        let instance = LexoraModel()
+        _model = StateObject(wrappedValue: instance)
+        floatingToolbar = FloatingToolbarController(model: instance)
+    }
 
     var body: some Scene {
         WindowGroup("Lexora") {
             ContentView(model: model)
                 .frame(minWidth: 980, minHeight: 680)
+                .onAppear { floatingToolbar.start() }
                 .preferredColorScheme(.dark)
         }
         .windowResizability(.contentSize)
@@ -181,6 +189,108 @@ final class LexoraModel: ObservableObject {
         UserDefaults.standard.set(modelID, forKey: "modelID")
         UserDefaults.standard.set(useMock, forKey: "useMock")
         UserDefaults.standard.set(targetLanguage, forKey: "targetLanguage")
+    }
+}
+
+
+@MainActor
+final class FloatingToolbarController: NSObject {
+    private weak var model: LexoraModel?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
+    private var panel: NSPanel?
+    private var hideTask: Task<Void, Never>?
+
+    init(model: LexoraModel) {
+        self.model = model
+        super.init()
+    }
+
+    func start() {
+        guard globalMouseMonitor == nil else { return }
+        let handler: (NSEvent) -> Void = { [weak self] event in
+            guard let self else { return }
+            guard NSApp.isActive == false else { return }
+            guard let selected = self.readAccessibilitySelection(), !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let point = NSEvent.mouseLocation
+            Task { @MainActor in self.show(text: selected, at: point) }
+        }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp, handler: handler)
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+            guard let self, NSApp.isActive == false, let selected = self.readAccessibilitySelection(), !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return event }
+            self.show(text: selected, at: NSEvent.mouseLocation)
+            return event
+        }
+    }
+
+    private func readAccessibilitySelection() -> String? {
+        let system = AXUIElementCreateSystemWide()
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let focused else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused as! AXUIElement, kAXSelectedTextAttribute as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+
+    private func show(text: String, at point: NSPoint) {
+        model?.selectedText = text
+        let view = FloatingToolbarView(text: text) { [weak self] action in self?.choose(action) }
+        if panel == nil {
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 254, height: 48), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+            panel.isFloatingPanel = true
+            panel.level = .floating
+            panel.hidesOnDeactivate = false
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = true
+            self.panel = panel
+        }
+        panel?.contentView = NSHostingView(rootView: view)
+        let width: CGFloat = 254
+        let x = max(12, min(point.x - width / 2, NSScreen.main?.visibleFrame.maxX ?? point.x - width))
+        let y = min(point.y + 12, NSScreen.main?.visibleFrame.maxY ?? point.y)
+        panel?.setFrameOrigin(NSPoint(x: x, y: y))
+        panel?.orderFrontRegardless()
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(8))
+            if !Task.isCancelled { self.panel?.orderOut(nil) }
+        }
+    }
+
+    private func choose(_ action: LexoraModel.Action) {
+        panel?.orderOut(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        model?.perform(action)
+    }
+}
+
+struct FloatingToolbarView: View {
+    let text: String
+    let action: (LexoraModel.Action) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(text).lineLimit(1).font(.system(size: 12, weight: .medium, design: .rounded)).foregroundStyle(.white).frame(maxWidth: 86, alignment: .leading)
+            Divider().frame(height: 22).overlay(.white.opacity(0.2))
+            ToolbarActionButton(title: "翻译", icon: "character.book.closed") { action(.translate) }
+            ToolbarActionButton(title: "解释", icon: "lightbulb") { action(.explain) }
+            ToolbarActionButton(title: "发音", icon: "speaker.wave.2") { action(.pronounce) }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color(red: 0.12, green: 0.09, blue: 0.22).opacity(0.92), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18)))
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+    }
+}
+
+struct ToolbarActionButton: View {
+    let title: String
+    let icon: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) { Image(systemName: icon).font(.system(size: 12, weight: .semibold)).frame(width: 28, height: 28).foregroundStyle(.white).background(Color.white.opacity(0.08), in: Circle()) }.buttonStyle(.plain).help(title)
     }
 }
 
