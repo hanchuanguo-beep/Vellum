@@ -63,9 +63,6 @@ final class LexoraModel: ObservableObject {
         }
     }
 
-    deinit {
-        if let monitor = globalHotkeyMonitor { NSEvent.removeMonitor(monitor) }
-    }
 
     private func loadVaultKey() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
