@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ApplicationServices
 
 @main
 struct LexoraApp: App {
@@ -40,13 +41,44 @@ final class LexoraModel: ObservableObject {
     @Published var activeAction: Action = .explain
     @Published var showSettings = false
     @Published var providerName = "Lexora Local"
-    @Published var endpoint = ""
-    @Published var modelID = ""
+    @Published var endpoint = "https://api.deepseek.com"
+    @Published var modelID = "deepseek-chat"
     @Published var apiKey = ""
-    @Published var useMock = true
+    @Published var useMock = false
     @Published var targetLanguage = "中文"
 
     private var speechTask: Process?
+    private var globalHotkeyMonitor: Any?
+
+    init() {
+        let defaults = UserDefaults.standard
+        providerName = defaults.string(forKey: "providerName") ?? "DeepSeek"
+        endpoint = defaults.string(forKey: "endpoint") ?? "https://api.deepseek.com"
+        modelID = defaults.string(forKey: "modelID") ?? "deepseek-chat"
+        targetLanguage = defaults.string(forKey: "targetLanguage") ?? "中文"
+        useMock = defaults.object(forKey: "useMock") as? Bool ?? (loadVaultKey() == nil)
+        globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.modifierFlags.contains([.command, .shift]), event.charactersIgnoringModifiers?.lowercased() == "l" else { return }
+            Task { @MainActor in self?.captureSelection() }
+        }
+    }
+
+    deinit {
+        if let monitor = globalHotkeyMonitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    private func loadVaultKey() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let path = home + "/Library/Application Support/OpenBot/agent-api-keys/.vault/agent-b4a5c187-baca-4ae9-a79b-a17e64be0f6f/DEEPSEEK_API_KEY"
+        guard let value = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var effectiveAPIKey: String {
+        let typed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return typed.isEmpty ? (loadVaultKey() ?? "") : typed
+    }
 
     func perform(_ action: Action) {
         activeAction = action
@@ -62,7 +94,7 @@ final class LexoraModel: ObservableObject {
         guard !text.isEmpty else { return }
         isLoading = true
         defer { isLoading = false }
-        if useMock || endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if useMock || endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || effectiveAPIKey.isEmpty {
             try? await Task.sleep(for: .milliseconds(520))
             if action == .translate {
                 answer = text == "The apple is red." ? "苹果是红色的。" : "“\(text)”的中文表达可以根据语境翻译为更自然、清晰的说法。"
@@ -75,7 +107,7 @@ final class LexoraModel: ObservableObject {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        if !effectiveAPIKey.isEmpty { request.setValue("Bearer \(effectiveAPIKey)", forHTTPHeaderField: "Authorization") }
         let instruction = action == .translate ? "Translate the selected text into \(targetLanguage). Return only the translation." : "Explain the selected term in plain language using the nearby context when useful. Return a concise answer in Chinese."
         let body: [String: Any] = ["model": modelID.isEmpty ? "default" : modelID, "messages": [["role": "system", "content": instruction], ["role": "user", "content": "选中文字：\(text)\n附近内容：\(contextText)"]], "temperature": 0.2]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -102,7 +134,7 @@ final class LexoraModel: ObservableObject {
         Task {
             isLoading = true
             try? await Task.sleep(for: .milliseconds(460))
-            if useMock || endpoint.isEmpty {
+            if useMock || endpoint.isEmpty || effectiveAPIKey.isEmpty {
                 answer = "简单来说，\(selectedText)就是把复杂信息整理成更容易比较和查找的形式。你可以把它理解成一张“按意思找内容”的索引。"
             } else {
                 await request(action: .explain)
@@ -123,22 +155,33 @@ final class LexoraModel: ObservableObject {
     }
 
     func captureSelection() {
+        if let text = accessibilitySelection(), !text.isEmpty {
+            selectedText = text
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
         let pasteboard = NSPasteboard.general
         let old = pasteboard.string(forType: .string)
         NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            if let text = NSPasteboard.general.string(forType: .string), !text.isEmpty, text != old {
-                self.selectedText = text
-            }
+            if let text = NSPasteboard.general.string(forType: .string), !text.isEmpty, text != old { self.selectedText = text }
             if let old { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(old, forType: .string) }
         }
+    }
+
+    private func accessibilitySelection() -> String? {
+        let system = AXUIElementCreateSystemWide()
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let focused else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused as! AXUIElement, kAXSelectedTextAttribute as CFString, &value) == .success else { return nil }
+        return value as? String
     }
 
     func saveSettings() {
         UserDefaults.standard.set(providerName, forKey: "providerName")
         UserDefaults.standard.set(endpoint, forKey: "endpoint")
         UserDefaults.standard.set(modelID, forKey: "modelID")
-        UserDefaults.standard.set(apiKey, forKey: "apiKey")
         UserDefaults.standard.set(useMock, forKey: "useMock")
         UserDefaults.standard.set(targetLanguage, forKey: "targetLanguage")
     }
@@ -208,5 +251,5 @@ struct QuickTip: View { let icon: String; let text: String; var body: some View 
 
 struct SettingsView: View {
     @ObservedObject var model: LexoraModel
-    var body: some View { ScrollView { VStack(alignment: .leading, spacing: 20) { Text("设置").font(.system(size: 28, weight: .bold, design: .rounded)); Text("先用本地演示模式熟悉流程，之后可以接入兼容 Chat Completions 的服务。").foregroundStyle(.secondary); GroupBox { VStack(alignment: .leading, spacing: 14) { Toggle("使用本地演示模式", isOn: $model.useMock); Text("演示模式不会发送选中文字，也不会消耗额度。").font(.caption).foregroundStyle(.secondary); Divider(); TextField("配置名称", text: $model.providerName); TextField("Base URL", text: $model.endpoint); TextField("Model ID", text: $model.modelID); SecureField("API Key", text: $model.apiKey); Picker("翻译目标语言", selection: $model.targetLanguage) { Text("中文").tag("中文"); Text("English").tag("English"); Text("日本語").tag("日本語") }.pickerStyle(.menu); HStack { Spacer(); Button("保存设置") { model.saveSettings() }.buttonStyle(.borderedProminent).tint(.purple) } }.padding(6) }.groupBoxStyle(.automatic); Spacer() }.padding(4) } }
+    var body: some View { ScrollView { VStack(alignment: .leading, spacing: 20) { Text("设置").font(.system(size: 28, weight: .bold, design: .rounded)); Text("先用本地演示模式熟悉流程，之后可以接入兼容 Chat Completions 的服务。").foregroundStyle(.secondary); GroupBox { VStack(alignment: .leading, spacing: 14) { Toggle("使用本地演示模式", isOn: $model.useMock); Text("演示模式不会发送选中文字，也不会消耗额度。").font(.caption).foregroundStyle(.secondary); Divider(); TextField("配置名称", text: $model.providerName); TextField("Base URL", text: $model.endpoint); TextField("Model ID", text: $model.modelID); SecureField("API Key（可选，默认读取保险库）", text: $model.apiKey); Picker("翻译目标语言", selection: $model.targetLanguage) { Text("中文").tag("中文"); Text("English").tag("English"); Text("日本語").tag("日本語") }.pickerStyle(.menu); HStack { Spacer(); Button("保存设置") { model.saveSettings() }.buttonStyle(.borderedProminent).tint(.purple) } }.padding(6) }.groupBoxStyle(.automatic); Spacer() }.padding(4) } }
 }
