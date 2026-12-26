@@ -71,10 +71,12 @@ final class SessionModel: ObservableObject {
         paused = defaults.bool(forKey: "vellum.paused")
         refreshCommands()
         if !hasSavedCommandChoice,
-           let codex = installedCommands.first(where: { $0.id == "codex" && $0.isInstalled }),
-           let path = codex.path {
+           let preferred = ["agy", "codex"].compactMap({ id in
+               installedCommands.first(where: { $0.id == id && $0.isInstalled })
+           }).first,
+           let path = preferred.path {
             useCommand = true
-            commandID = codex.id
+            commandID = preferred.id
             commandPath = path
         }
         refreshKeyStatus()

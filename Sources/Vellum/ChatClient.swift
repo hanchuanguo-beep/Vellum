@@ -199,7 +199,8 @@ private final class CommandRunner: @unchecked Sendable {
             "/bin",
             NSHomeDirectory() + "/.local/bin",
             NSHomeDirectory() + "/.npm-global/bin",
-            NSHomeDirectory() + "/.cargo/bin"
+            NSHomeDirectory() + "/.cargo/bin",
+            NSHomeDirectory() + "/.gemini/bin"
         ].joined(separator: ":")
         environment["PATH"] = knownPath + ":" + (environment["PATH"] ?? "")
         process.environment = environment

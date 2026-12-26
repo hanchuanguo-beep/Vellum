@@ -32,12 +32,13 @@ enum CLIRegistry {
         "/bin",
         NSHomeDirectory() + "/.local/bin",
         NSHomeDirectory() + "/.npm-global/bin",
-        NSHomeDirectory() + "/.cargo/bin"
+        NSHomeDirectory() + "/.cargo/bin",
+        NSHomeDirectory() + "/.gemini/bin"
     ]
 
     static let definitions: [CLICommand] = [
         CLICommand(id: "custom", name: "自定义命令", executable: "", summary: "把完整提示通过标准输入交给你的程序", argumentMode: .standardInput, outputMode: .plain),
-        CLICommand(id: "agy", name: "Antigravity", executable: "agy", summary: "Google 账号的无界面调用", argumentMode: .promptArgument, outputMode: .plain),
+        CLICommand(id: "agy", name: "Antigravity", executable: "agy", summary: "Google 账号的无界面调用", argumentMode: .promptArgument, outputMode: .jsonLines),
         CLICommand(id: "codex", name: "Codex CLI", executable: "codex", summary: "Codex 的一次性任务模式", argumentMode: .promptArgument, outputMode: .jsonLines),
         CLICommand(id: "claude", name: "Claude Code", executable: "claude", summary: "Claude Code 的打印模式", argumentMode: .promptArgument, outputMode: .plain),
         CLICommand(id: "copilot", name: "GitHub Copilot", executable: "copilot", summary: "Copilot 的提示模式", argumentMode: .promptArgument, outputMode: .plain),
@@ -85,7 +86,7 @@ enum CLIRegistry {
         let arguments: [String]
         switch id {
         case "agy":
-            arguments = ["-p", prompt]
+            arguments = ["--sandbox", "--output-format", "json", "--disable-slash-commands", "--print=\(prompt)"]
         case "codex":
             arguments = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--config", "approval_policy=\"never\"", prompt]
         case "claude":
@@ -107,6 +108,12 @@ enum CLIRegistry {
 
     static func text(from raw: String, mode: CLICommand.OutputMode) -> String {
         guard mode == .jsonLines else { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let data = raw.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) {
+            var direct: [String] = []
+            collectText(object, into: &direct)
+            if !direct.isEmpty { return direct.joined().trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
         var pieces: [String] = []
         for line in raw.split(whereSeparator: \.isNewline) {
             guard let data = String(line).data(using: .utf8),
@@ -124,7 +131,7 @@ enum CLIRegistry {
         }
         if let object = value as? [String: Any] {
             if let item = object["item"] { collectText(item, into: &pieces) }
-            for key in ["text", "content", "output", "message"] {
+            for key in ["text", "content", "output", "response", "message"] {
                 if let nested = object[key] { collectText(nested, into: &pieces) }
             }
             if let delta = object["delta"] { collectText(delta, into: &pieces) }
