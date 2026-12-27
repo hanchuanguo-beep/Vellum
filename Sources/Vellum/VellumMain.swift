@@ -22,6 +22,11 @@ final class AppRuntime: ObservableObject {
         guard !started else { return }
         started = true
         selection.start()
+        // Ask macOS for Accessibility access on first launch. Without this,
+        // global mouse/key monitors stay silent and the app appears idle.
+        if !AXIsProcessTrusted() {
+            promptAccessibility()
+        }
         if CommandLine.arguments.contains("--settings") {
             showSettings()
         }
