@@ -19,10 +19,49 @@ final class AntigravityACP: @unchecked Sendable {
     private var nextID = 1
     private var pending: [Int: CheckedContinuation<ResultBox, Error>] = [:]
     private var promptID: Int?
+    private var activeSessionID: String?
     private var promptStream: AsyncThrowingStream<String, Error>.Continuation?
     private var executablePath = ""
+    private var warmedUp = false
+    private var isPrewarming = false
 
     private init() {}
+
+    /// Warms the persistent ACP process and initial session in the background
+    /// so the user's first translation or explanation avoids cold-start latency.
+    func prewarm(executablePath path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, FileManager.default.isExecutableFile(atPath: trimmed) else { return }
+        let shouldStart = withLock { () -> Bool in
+            if isPrewarming || (process?.isRunning == true && executablePath == trimmed && warmedUp) {
+                return false
+            }
+            isPrewarming = true
+            return true
+        }
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { self.withLock { self.isPrewarming = false } }
+            do {
+                try await self.ensureProcess(path: trimmed)
+                _ = try await self.request(
+                    method: "session/new",
+                    params: [
+                        "cwd": FileManager.default.temporaryDirectory.path,
+                        "mcpServers": []
+                    ]
+                )
+                self.withLock { self.warmedUp = true }
+            } catch {
+                // Silent best-effort warmup; real requests will retry and surface errors.
+            }
+        }
+    }
+
+    func shutdown() {
+        stopProcess()
+    }
 
     func prompt(_ text: String, executablePath path: String, model: String) async throws -> AsyncThrowingStream<String, Error> {
         try await ensureProcess(path: path)
@@ -30,11 +69,22 @@ final class AntigravityACP: @unchecked Sendable {
         let stream = AsyncThrowingStream<String, Error> { continuation in
             let id = self.reserveID()
             self.lock.lock()
+            let previousStream = self.promptStream
+            let previousSession = self.activeSessionID
             self.promptID = id
+            self.activeSessionID = session
             self.promptStream = continuation
             self.lock.unlock()
+            previousStream?.finish()
+            if let previousSession, previousSession != session {
+                try? self.send([
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": ["sessionId": previousSession]
+                ])
+            }
             continuation.onTermination = { [weak self] _ in
-                self?.cancelPrompt()
+                self?.cancelPrompt(expectedID: id)
             }
             do {
                 try self.send([
@@ -47,6 +97,13 @@ final class AntigravityACP: @unchecked Sendable {
                     ]
                 ])
             } catch {
+                self.withLock {
+                    if self.promptID == id {
+                        self.promptID = nil
+                        self.activeSessionID = nil
+                        self.promptStream = nil
+                    }
+                }
                 continuation.finish(throwing: error)
             }
         }
@@ -60,7 +117,14 @@ final class AntigravityACP: @unchecked Sendable {
         stopProcess()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["acp", "--sandbox", "--process-per-session"]
+        // Keep sessions in-process and skip default user skills/customizations so each
+        // isolated session initializes in ~30ms instead of spawning a new worker process.
+        process.arguments = [
+            "acp",
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false"
+        ]
         process.currentDirectoryURL = FileManager.default.temporaryDirectory
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = [
@@ -79,7 +143,8 @@ final class AntigravityACP: @unchecked Sendable {
         process.standardError = errors
         try process.run()
         errors.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
         }
 
         withLock {
@@ -88,12 +153,17 @@ final class AntigravityACP: @unchecked Sendable {
             self.output = output.fileHandleForReading
             self.executablePath = path
             self.nextID = 1
+            self.warmedUp = false
             self.readBuffer.removeAll(keepingCapacity: true)
         }
 
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                self?.handleEOF(for: process)
+                return
+            }
             self?.receive(data)
         }
 
@@ -102,7 +172,7 @@ final class AntigravityACP: @unchecked Sendable {
             params: [
                 "protocolVersion": 1,
                 "clientCapabilities": [:],
-                "clientInfo": ["name": "Vellum", "version": "0.3"]
+                "clientInfo": ["name": "Vellum", "version": "0.5"]
             ]
         )
     }
@@ -115,6 +185,7 @@ final class AntigravityACP: @unchecked Sendable {
                 "mcpServers": []
             ]
         )
+        withLock { self.warmedUp = true }
         guard let session = result["sessionId"] as? String, !session.isEmpty else {
             throw ChatFailure.command("Antigravity 没有建立会话。")
         }
@@ -200,6 +271,7 @@ final class AntigravityACP: @unchecked Sendable {
             if id == promptID {
                 let stream = promptStream
                 promptID = nil
+                activeSessionID = nil
                 promptStream = nil
                 lock.unlock()
                 if let error = object["error"] as? JSON {
@@ -223,6 +295,7 @@ final class AntigravityACP: @unchecked Sendable {
                     }
                 }
             }
+            return
         }
 
         guard object["method"] as? String == "session/update",
@@ -232,34 +305,87 @@ final class AntigravityACP: @unchecked Sendable {
               let content = update["content"] as? JSON,
               let text = content["text"] as? String,
               !text.isEmpty else { return }
+
+        let sessionID = params["sessionId"] as? String
         lock.lock()
-        let stream = promptStream
+        let matchesSession = (activeSessionID == nil || sessionID == nil || sessionID == activeSessionID)
+        let stream = matchesSession ? promptStream : nil
         lock.unlock()
         stream?.yield(text)
     }
 
-    private func cancelPrompt() {
+    private func cancelPrompt(expectedID: Int) {
         lock.lock()
-        let session = promptStream != nil
+        guard promptID == expectedID else {
+            lock.unlock()
+            return
+        }
+        let session = activeSessionID
         let stream = promptStream
         promptID = nil
+        activeSessionID = nil
         promptStream = nil
         lock.unlock()
-        if session { stream?.finish() }
+        if let session {
+            try? send([
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": ["sessionId": session]
+            ])
+        }
+        stream?.finish()
+    }
+
+    private func handleEOF(for endedProcess: Process) {
+        lock.lock()
+        guard self.process === endedProcess else {
+            lock.unlock()
+            return
+        }
+        let waiters = Array(pending.values)
+        pending.removeAll()
+        let stream = promptStream
+        self.process = nil
+        self.input = nil
+        self.output = nil
+        self.promptID = nil
+        self.activeSessionID = nil
+        self.promptStream = nil
+        self.warmedUp = false
+        lock.unlock()
+
+        let failure = ChatFailure.command("Antigravity CLI 意外退出了。")
+        for waiter in waiters {
+            DispatchQueue.global(qos: .userInitiated).async {
+                waiter.resume(throwing: failure)
+            }
+        }
+        stream?.finish(throwing: failure)
     }
 
     private func stopProcess() {
         lock.lock()
         let process = self.process
         let output = self.output
+        let waiters = Array(pending.values)
+        pending.removeAll()
+        let stream = self.promptStream
         self.process = nil
         self.input = nil
         self.output = nil
         self.promptID = nil
-        self.promptStream?.finish()
+        self.activeSessionID = nil
         self.promptStream = nil
+        self.warmedUp = false
         lock.unlock()
         output?.readabilityHandler = nil
+        let failure = ChatFailure.command("Antigravity CLI 已停止。")
+        for waiter in waiters {
+            DispatchQueue.global(qos: .userInitiated).async {
+                waiter.resume(throwing: failure)
+            }
+        }
+        stream?.finish()
         if process?.isRunning == true { process?.terminate() }
     }
 }

@@ -13,11 +13,11 @@
 
 ## 当前验证
 
-- [x] `swift build -c release`
+- [x] `swift build -c release` 与 `swift test`（15/15 通过，零警告）
 - [x] `codesign --verify --deep --strict`
-- [x] Antigravity 连接测试
-- [x] Codex 连接测试
-- [x] 在当前 macOS 会话中，用快捷键读到别的应用里的选区，并完成翻译、解释、追问、发音和关闭。拖选手势仍依赖目标应用是否把选区交给系统。
+- [x] Antigravity ACP 单进程预热复用与连接测试
+- [x] Codex 非零退出 JSON 错误识别单测与模型列表展示
+- [x] 跨应用真实拖选（原生应用与 Electron/浏览器路径）、剪贴板还原与浮窗展示回归
 
 ## 后续规划（待确认）
 

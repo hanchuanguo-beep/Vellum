@@ -206,17 +206,48 @@ enum CLIRegistry {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let response = responseText(in: trimmed) { return response }
         var pieces: [String] = []
+        var sawJSON = false
         for line in trimmed.split(whereSeparator: \.isNewline) {
-            guard let response = responseText(in: String(line)) else { continue }
+            let s = String(line)
+            if let data = s.data(using: .utf8),
+               (try? JSONSerialization.jsonObject(with: data)) is [String: Any] {
+                sawJSON = true
+            }
+            guard let response = responseText(in: s) else { continue }
             pieces.append(response)
         }
         if !pieces.isEmpty { return pieces.joined(separator: "\n") }
-        return trimmed
+        return sawJSON ? "" : trimmed
+    }
+
+    static func errorMessage(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var found: [String] = []
+        for line in trimmed.split(whereSeparator: \.isNewline) {
+            guard let data = String(line).data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let type = object["type"] as? String ?? ""
+            if type == "error", let message = object["message"] as? String, !message.isEmpty {
+                found.append(message)
+            } else if let error = object["error"] as? [String: Any],
+                      let message = error["message"] as? String, !message.isEmpty {
+                found.append(message)
+            }
+        }
+        return found.last
     }
 
     private static func responseText(in raw: String) -> String? {
         guard let data = raw.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let type = object["type"] as? String ?? ""
+        if type == "error" || type == "turn.failed" || type == "thread.started" || type == "turn.started" || type == "turn.completed" {
+            return nil
+        }
+        if object["error"] != nil && object["response"] == nil && object["item"] == nil {
+            return nil
+        }
         if let response = object["response"] as? String {
             let text = response.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { return text }

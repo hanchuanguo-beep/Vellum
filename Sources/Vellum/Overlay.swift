@@ -6,7 +6,7 @@ enum OverlayMetrics {
         switch phase {
         case .idle: return NSSize(width: 1, height: 1)
         case .bar: return NSSize(width: 348, height: 52)
-        case .card: return NSSize(width: 420, height: 304)
+        case .card: return NSSize(width: 420, height: 332)
         case .permission: return NSSize(width: 340, height: 176)
         case .notice: return NSSize(width: 280, height: 64)
         }
@@ -22,13 +22,25 @@ enum Ink {
     static let warn = Color(red: 0.545, green: 0.227, blue: 0.157)
 }
 
+final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class KeyPanel: NSPanel {
+    var shouldActivateOnClick = false
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown, !isKeyWindow {
-            makeKey()
+        if event.type == .leftMouseDown {
+            // When clicking the lower input area of the answer card, activate the app
+            // so Chinese/Japanese IME and standard editing shortcuts work reliably.
+            if shouldActivateOnClick, event.locationInWindow.y < 64 {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if !isKeyWindow {
+                makeKey()
+            }
         }
         super.sendEvent(event)
     }
@@ -38,7 +50,8 @@ final class KeyPanel: NSPanel {
 final class OverlayController {
     let model: SessionModel
     private var panel: KeyPanel?
-    private var host: NSHostingView<OverlayRoot>?
+    private var host: ClickThroughHostingView<OverlayRoot>?
+    private var lastPhase: SessionModel.Phase = .idle
 
     init(model: SessionModel) {
         self.model = model
@@ -54,19 +67,28 @@ final class OverlayController {
 
     private func sync() {
         if model.phase == .idle {
+            lastPhase = .idle
             panel?.orderOut(nil)
             return
         }
         let panel = ensurePanel()
         if host == nil {
-            let host = NSHostingView(rootView: OverlayRoot(model: model))
+            let host = ClickThroughHostingView(rootView: OverlayRoot(model: model))
             host.translatesAutoresizingMaskIntoConstraints = false
             panel.contentView = host
             self.host = host
         }
+        let phaseChanged = lastPhase != model.phase
+        let isCard = model.phase == .card
+        panel.shouldActivateOnClick = isCard
+        panel.isMovable = isCard
+        panel.isMovableByWindowBackground = isCard
         let size = OverlayMetrics.size(for: model.phase)
         panel.setContentSize(size)
-        place(panel, size: size, anchor: model.anchor)
+        if phaseChanged || !isCard {
+            place(panel, size: size, anchor: model.anchor)
+        }
+        lastPhase = model.phase
         panel.orderFrontRegardless()
     }
 
@@ -176,42 +198,54 @@ struct CardView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .padding(.top, 8)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if model.answer.isEmpty && model.isLoading && model.turns.isEmpty {
-                        Text("正在读这句…")
-                            .font(.system(size: 16, design: .serif))
-                            .foregroundStyle(Ink.mute)
-                    } else {
-                        Text(model.answer)
-                            .font(.system(size: 16, design: .serif))
-                            .foregroundStyle(Ink.ink)
-                            .lineSpacing(5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    ForEach(model.turns) { turn in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(turn.question)
-                                .font(.system(size: 13, weight: .medium))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if model.answer.isEmpty && model.isLoading && model.turns.isEmpty {
+                            Text("正在读这句…")
+                                .font(.system(size: 16, design: .serif))
                                 .foregroundStyle(Ink.mute)
-                            Text(turn.answer.isEmpty && model.isLoading ? "正在读这句…" : turn.answer)
+                        } else {
+                            Text(model.answer)
                                 .font(.system(size: 16, design: .serif))
                                 .foregroundStyle(Ink.ink)
-                                .lineSpacing(4)
+                                .lineSpacing(5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
+                        ForEach(model.turns) { turn in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(turn.question)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(Ink.mute)
+                                Text(turn.answer.isEmpty && model.isLoading ? "正在读这句…" : turn.answer)
+                                    .font(.system(size: 16, design: .serif))
+                                    .foregroundStyle(Ink.ink)
+                                    .lineSpacing(4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if let error = model.errorText {
+                            Text(error)
+                                .font(.system(size: 13))
+                                .foregroundStyle(Ink.warn)
+                        }
+                        Color.clear.frame(height: 1).id("card-bottom")
                     }
-                    if let error = model.errorText {
-                        Text(error)
-                            .font(.system(size: 13))
-                            .foregroundStyle(Ink.warn)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 10)
+                }
+                .frame(height: 184)
+                .onChange(of: model.turns.count) { _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("card-bottom", anchor: .bottom)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 10)
+                .onChange(of: model.turns.last?.answer ?? "") { _ in
+                    proxy.scrollTo("card-bottom", anchor: .bottom)
+                }
             }
-            .frame(height: 156)
             Rectangle().fill(Ink.line).frame(height: 1).padding(.bottom, 10)
             HStack(spacing: 8) {
                 TextField("接着问这句", text: $model.draft)
@@ -232,7 +266,7 @@ struct CardView: View {
             }
         }
         .padding(16)
-        .frame(width: 420, height: 304, alignment: .topLeading)
+        .frame(width: 420, height: 332, alignment: .topLeading)
         .paperCard(radius: 18)
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Combine
 import SwiftUI
 
 @MainActor
@@ -11,6 +12,7 @@ final class AppRuntime: ObservableObject {
     let selection: SelectionService
     private var settingsWindow: NSWindow?
     private var started = false
+    private var trustWatcher: Timer?
 
     private init() {
         let overlay = OverlayController(model: model)
@@ -22,12 +24,14 @@ final class AppRuntime: ObservableObject {
         guard !started else { return }
         started = true
         selection.start()
+        model.prewarmIfNeeded()
         // Opening the app from Finder should show a real window. The menu bar
         // item remains available, while the workbench makes the app discoverable.
         showSettings()
         // Ask after the workbench is visible so the system prompt is not hidden
         // behind a newly activated window.
         if !AXIsProcessTrusted() {
+            watchTrustTransition()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 promptAccessibility()
             }
@@ -42,6 +46,18 @@ final class AppRuntime: ObservableObject {
                 context: "先用向量数据库找出与问题相关的文档，再把这些文档交给模型回答。",
                 anchor: point
             )
+        }
+    }
+
+    private func watchTrustTransition() {
+        trustWatcher?.invalidate()
+        trustWatcher = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] timer in
+            guard AXIsProcessTrusted() else { return }
+            timer.invalidate()
+            Task { @MainActor in
+                self?.trustWatcher = nil
+                self?.selection.restart()
+            }
         }
     }
 
@@ -85,6 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         Task { @MainActor in AppRuntime.shared.showSettings() }
         return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AntigravityACP.shared.shutdown()
     }
 }
 
@@ -232,16 +252,13 @@ struct SettingsView: View {
     private func modelSection(_ command: CLICommand) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("模型")
-            ScrollView {
-                FlowLayout(spacing: 8) {
-                    ForEach(command.familyTitles, id: \.self) { title in
-                        Chip(title: title, selected: command.option(for: model.modelID)?.title == title) {
-                            model.applyModel(title: title)
-                        }
+            FlowLayout(spacing: 8) {
+                ForEach(command.familyTitles, id: \.self) { title in
+                    Chip(title: title, selected: command.option(for: model.modelID)?.title == title) {
+                        model.applyModel(title: title)
                     }
                 }
             }
-            .frame(maxHeight: 68)
         }
     }
 
@@ -267,11 +284,11 @@ struct SettingsView: View {
 
     private var testRow: some View {
         HStack(spacing: 12) {
-            QuietButton(title: model.isTesting ? "正在试" : "试一次", prominent: true) {
+            QuietButton(title: model.isTesting ? "正在试…" : "试一次", prominent: true) {
                 model.testConnection()
             }
             .disabled(model.isTesting)
-            if !model.testState.isEmpty {
+            if !model.isTesting, !model.testState.isEmpty {
                 Text(model.testState)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(model.testState == "已连通" ? Ink.brass : Ink.mute)

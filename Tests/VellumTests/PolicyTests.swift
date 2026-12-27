@@ -111,6 +111,26 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(agy?.fastModel, "gemini-4-hydrogen-low")
     }
 
+    func testJSONLinesIgnoreErrorEventsAndExtractErrorMessage() {
+        let raw = """
+        {"type":"thread.started","thread_id":"abc"}
+        {"type":"turn.started"}
+        {"type":"error","message":"You've hit your usage limit."}
+        {"type":"turn.failed","error":{"message":"You've hit your usage limit."}}
+        """
+        XCTAssertEqual(CLIRegistry.text(from: raw, mode: .jsonLines), "")
+        XCTAssertEqual(CLIRegistry.errorMessage(from: raw), "You've hit your usage limit.")
+    }
+
+    func testCopyFallbackAllowsUnknownRangeInElectronOrWebApps() {
+        XCTAssertTrue(TextPolicy.shouldCopyFallback(
+            gesture: .drag, axText: nil, rangeLength: nil, secure: false, sourceUnchanged: true, trusted: true
+        ))
+        XCTAssertTrue(TextPolicy.shouldCopyFallback(
+            gesture: .doubleClick, axText: nil, rangeLength: nil, secure: false, sourceUnchanged: true, trusted: true
+        ))
+    }
+
     func testSpeechLanguage() {
         XCTAssertEqual(TextPolicy.speechLanguage(for: "apple"), "en-US")
         XCTAssertEqual(TextPolicy.speechLanguage(for: "向量数据库"), "zh-CN")

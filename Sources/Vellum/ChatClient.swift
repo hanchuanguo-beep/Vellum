@@ -267,9 +267,15 @@ private final class CommandRunner: @unchecked Sendable {
         }
         _ = group.wait(timeout: .now() + 2)
         let text = box.string()
-        if process.terminationStatus != 0, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if process.terminationStatus != 0 {
+            if let jsonError = CLIRegistry.errorMessage(from: text) {
+                let brief = jsonError.count > 280 ? String(jsonError.prefix(280)) : jsonError
+                throw ChatFailure.command(brief)
+            }
             let detail = errorBox.string().trimmingCharacters(in: .whitespacesAndNewlines)
-            let brief = detail.count > 280 ? String(detail.prefix(280)) : detail
+            let fallback = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = detail.isEmpty ? fallback : detail
+            let brief = raw.count > 280 ? String(raw.prefix(280)) : raw
             throw ChatFailure.command(brief.isEmpty ? "命令没有完成。" : brief)
         }
         return text

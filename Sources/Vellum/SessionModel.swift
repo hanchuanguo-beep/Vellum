@@ -258,6 +258,15 @@ final class SessionModel: ObservableObject {
         }
         testState = ""
         persist()
+        prewarmIfNeeded()
+    }
+
+    func prewarmIfNeeded() {
+        guard useCommand, commandID == "agy" else { return }
+        let explicit = commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let definition = CLIRegistry.definitions.first(where: { $0.id == "agy" }),
+              let path = CLIRegistry.executable(for: definition, explicitPath: explicit.isEmpty ? nil : explicit) else { return }
+        AntigravityACP.shared.prewarm(executablePath: path)
     }
 
     func applyModel(title: String) {
