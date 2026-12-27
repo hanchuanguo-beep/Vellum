@@ -78,7 +78,10 @@ final class SelectionService {
             }
             insidePanel = false
             generation += 1
-            if model.phase != .idle {
+            // Keep the answer card open while the reader clicks elsewhere.
+            // Only the compact toolbar and transient notices should dismiss
+            // automatically. The card has an explicit close button and Escape.
+            if model.phase == .bar || model.phase == .permission || model.phase == .notice {
                 model.dismiss()
             }
             return

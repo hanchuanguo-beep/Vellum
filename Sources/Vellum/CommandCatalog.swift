@@ -86,7 +86,9 @@ enum CLIRegistry {
         let arguments: [String]
         switch id {
         case "agy":
-            arguments = ["--sandbox", "--output-format", "json", "--disable-slash-commands", "--print=\(prompt)"]
+            // Explanations are short reading tasks. Disable extended reasoning
+            // and use the fast Neon model to avoid paying a long thinking delay.
+            arguments = ["--sandbox", "--effort", "low", "--model", "gemini-4-neon-low", "--output-format", "json", "--disable-slash-commands", "--print=\(prompt)"]
         case "codex":
             arguments = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--config", "approval_policy=\"never\"", prompt]
         case "claude":

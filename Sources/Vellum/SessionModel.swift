@@ -80,6 +80,14 @@ final class SessionModel: ObservableObject {
             commandID = preferred.id
             commandPath = path
         }
+        // The API stream is substantially faster for short reading questions.
+        // Migrate an existing install once when the vault already has a key.
+        // CLI providers remain available in Settings for users who prefer them.
+        if !defaults.bool(forKey: "vellum.fastAPI.v1"), VaultSecrets.deepSeekKey() != nil {
+            useCommand = false
+            defaults.set(true, forKey: "vellum.fastAPI.v1")
+            persist()
+        }
         refreshKeyStatus()
     }
 
@@ -287,7 +295,7 @@ final class SessionModel: ObservableObject {
         isLoading = true
         errorText = nil
         let messages = buildMessages(action: action)
-        let settings = currentSettings(maxTokens: action == .translate ? 400 : 700)
+        let settings = currentSettings(maxTokens: action == .translate ? 240 : 360)
         task?.cancel()
         task = Task { @MainActor in
             var count = 0

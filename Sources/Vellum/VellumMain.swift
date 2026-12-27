@@ -27,6 +27,9 @@ final class AppRuntime: ObservableObject {
         if !AXIsProcessTrusted() {
             promptAccessibility()
         }
+        // Opening the app from Finder should show a real window. The menu bar
+        // item remains available, while the workbench makes the app discoverable.
+        showSettings()
         if CommandLine.arguments.contains("--settings") {
             showSettings()
         }
@@ -72,6 +75,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Task { @MainActor in AppRuntime.shared.showSettings() }
+        return true
+    }
 }
 
 @main
