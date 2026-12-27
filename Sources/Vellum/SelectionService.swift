@@ -13,6 +13,7 @@ final class SelectionService {
     private var generation = 0
     private var downPoint = NSPoint.zero
     private var downPID: pid_t = 0
+    private var lastForeignPID: pid_t = 0
     private var insidePanel = false
     private var didOfferPermission = false
 
@@ -27,13 +28,21 @@ final class SelectionService {
             let type = event.type
             let clickCount = event.clickCount
             let point = NSEvent.mouseLocation
-            Task { @MainActor in self?.handle(type: type, clickCount: clickCount, point: point) }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            Task { @MainActor in
+                self?.rememberForeign(front)
+                self?.handle(type: type, clickCount: clickCount, point: point)
+            }
         }
         localMouse = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown]) { [weak self] event in
             let type = event.type
             let clickCount = event.clickCount
             let point = NSEvent.mouseLocation
-            Task { @MainActor in self?.handle(type: type, clickCount: clickCount, point: point) }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            Task { @MainActor in
+                self?.rememberForeign(front)
+                self?.handle(type: type, clickCount: clickCount, point: point)
+            }
             return event
         }
         globalKey = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
@@ -41,8 +50,9 @@ final class SelectionService {
             let keyCode = event.keyCode
             let flags = event.modifierFlags
             let characters = event.charactersIgnoringModifiers
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             Task { @MainActor in
-                self?.handleKey(type: type, keyCode: keyCode, flags: flags, characters: characters)
+                self?.handleKey(type: type, keyCode: keyCode, flags: flags, characters: characters, frontPID: front)
             }
         }
         localKey = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
@@ -50,8 +60,9 @@ final class SelectionService {
             let keyCode = event.keyCode
             let flags = event.modifierFlags
             let characters = event.charactersIgnoringModifiers
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             Task { @MainActor in
-                self?.handleKey(type: type, keyCode: keyCode, flags: flags, characters: characters)
+                self?.handleKey(type: type, keyCode: keyCode, flags: flags, characters: characters, frontPID: front)
             }
             return event
         }
@@ -59,7 +70,17 @@ final class SelectionService {
 
     func captureNow() {
         guard !model.paused else { return }
-        schedule(.hotkey, delay: 0.02)
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        rememberForeign(front)
+        let source = front != 0 && front != getpid() ? front : lastForeignPID
+        generation += 1
+        resolve(.hotkey, point: NSEvent.mouseLocation, sourcePID: source, token: generation)
+    }
+
+    private func rememberForeign(_ pid: pid_t) {
+        if pid != 0, pid != getpid() {
+            lastForeignPID = pid
+        }
     }
 
     private func handle(type: NSEvent.EventType, clickCount: Int, point: NSPoint) {
@@ -100,11 +121,16 @@ final class SelectionService {
         }
     }
 
-    private func handleKey(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags, characters: String?) {
+    private func handleKey(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags, characters: String?, frontPID: pid_t) {
+        let previous = lastForeignPID
+        rememberForeign(frontPID)
         if type == .keyDown,
            flags.contains(.command), flags.contains(.shift),
            characters?.lowercased() == "l" {
-            captureNow()
+            guard !model.paused else { return }
+            let source = frontPID != 0 && frontPID != getpid() ? frontPID : previous
+            generation += 1
+            resolve(.hotkey, point: NSEvent.mouseLocation, sourcePID: source, fallbackPID: previous, token: generation)
             return
         }
         if type == .keyDown, keyCode == 53 {
@@ -134,11 +160,19 @@ final class SelectionService {
         }
     }
 
-    private func resolve(_ gesture: SelectionGesture, point: NSPoint, sourcePID: pid_t, token: Int) {
+    private func resolve(_ gesture: SelectionGesture, point: NSPoint, sourcePID: pid_t, fallbackPID: pid_t = 0, token: Int) {
         guard generation == token else { return }
         // Read first. The trust flag stays false while the system prompt is on screen,
         // even after the Accessibility switch is already on.
-        switch SelectionReader.read() {
+        // The hotkey can move focus before this runs, so try the app that was in front
+        // a moment earlier when the current one has no selection.
+        var reading = SelectionReader.read(from: sourcePID)
+        if case .word = reading {
+        } else if fallbackPID != 0, fallbackPID != sourcePID, fallbackPID != getpid() {
+            let earlier = SelectionReader.read(from: fallbackPID)
+            if case .word = earlier { reading = earlier }
+        }
+        switch reading {
         case .ours, .secure:
             return
         case .word(let text, let context, let anchor):

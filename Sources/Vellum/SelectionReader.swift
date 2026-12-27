@@ -10,8 +10,20 @@ enum ReadResult {
 }
 
 enum SelectionReader {
-    static func read() -> ReadResult {
-        guard let element = focusedElement() else { return .none(rangeLength: 0) }
+    static func read(from pid: pid_t = 0) -> ReadResult {
+        let system = focusedElement().map(interpret)
+        if case .word? = system { return system! }
+        if pid > 0, pid != getpid(), let element = focusedElement(in: pid) {
+            let owned = interpret(element)
+            if case .word = owned { return owned }
+            if case .secure = owned { return owned }
+        }
+        if case .ours? = system { return .ours }
+        if case .secure? = system { return .secure }
+        return system ?? .none(rangeLength: 0)
+    }
+
+    private static func interpret(_ element: AXUIElement) -> ReadResult {
         var owner: pid_t = 0
         AXUIElementGetPid(element, &owner)
         if owner == getpid() { return .ours }
@@ -35,8 +47,17 @@ enum SelectionReader {
 
     private static func focusedElement() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
+        return element(system, kAXFocusedUIElementAttribute as String)
+    }
+
+    private static func focusedElement(in pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        return element(app, kAXFocusedUIElementAttribute as String)
+    }
+
+    private static func element(_ root: AXUIElement, _ attribute: String) -> AXUIElement? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+        guard AXUIElementCopyAttributeValue(root, attribute as CFString, &value) == .success,
               let value else { return nil }
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)

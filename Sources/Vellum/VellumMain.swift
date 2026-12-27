@@ -60,7 +60,7 @@ final class AppRuntime: ObservableObject {
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
         window.backgroundColor = NSColor(calibratedRed: 0.973, green: 0.957, blue: 0.929, alpha: 1)
-        window.setContentSize(NSSize(width: 460, height: 560))
+        window.setContentSize(NSSize(width: 480, height: 520))
         window.center()
         window.isReleasedWhenClosed = false
         settingsWindow = window
@@ -70,6 +70,10 @@ final class AppRuntime: ObservableObject {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { @MainActor in
             AppRuntime.shared.startIfNeeded()
@@ -112,223 +116,241 @@ struct MenuContent: View {
 
 struct SettingsView: View {
     @ObservedObject var model: SessionModel
+    @State private var accessibilityTrusted = AXIsProcessTrusted()
+    private let accessibilityRefresh = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+    private let languages = ["中文", "English", "日本語"]
+    private let speeds = [("low", "最快"), ("medium", "均衡"), ("high", "更深")]
 
     private var readyCommands: [CLICommand] {
         model.installedCommands.filter { $0.id != "custom" && $0.isInstalled }
     }
 
-    private var missingCommandNames: String {
-        model.installedCommands
-            .filter { $0.id != "custom" && !$0.isInstalled }
-            .map(\.name)
-            .joined(separator: "、")
+    private var activeCommand: CLICommand? {
+        model.installedCommands.first { $0.id == model.commandID }
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Vellum")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
-                        .foregroundStyle(Ink.ink)
-                    Text(AXIsProcessTrusted()
-                         ? "选中文字后，旁边会出现翻译、解释和发音。"
-                         : "还不能读取其他应用里的文字。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Ink.mute)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !AXIsProcessTrusted() {
-                        QuietButton(title: "打开辅助功能", prominent: true) { openAccessibilitySettings() }
-                    }
+            VStack(alignment: .leading, spacing: 16) {
+                header
+                languageRow
+                commandSection
+                if let activeCommand, !activeCommand.familyTitles.isEmpty {
+                    modelSection(activeCommand)
+                    speedSection
                 }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("翻译成")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Ink.brass)
-                    HStack(spacing: 8) {
-                        ForEach(["中文", "English", "日本語"], id: \.self) { language in
-                            choiceChip(language, selected: model.targetLanguage == language) {
-                                model.setLanguage(language)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Button(model.paused ? "继续划词" : "暂停划词") {
-                            model.setPaused(!model.paused)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Ink.ink)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("谁来回答")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Ink.brass)
-                    HStack(spacing: 8) {
-                        choiceChip("DeepSeek", selected: !model.useCommand) { model.setUseCommand(false) }
-                        choiceChip("本机命令", selected: model.useCommand) { model.setUseCommand(true) }
-                    }
-                    if model.useCommand {
-                        commandList
-                    } else {
-                        apiFields
-                    }
-                }
+                testRow
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 36)
+            .padding(.horizontal, 26)
+            .padding(.top, 28)
             .padding(.bottom, 24)
-            .frame(width: 460, alignment: .topLeading)
+            .frame(width: 480, alignment: .topLeading)
         }
         .background(Ink.paper)
         .environment(\.colorScheme, .light)
+        .onReceive(accessibilityRefresh) { _ in
+            let trusted = AXIsProcessTrusted()
+            if trusted != accessibilityTrusted { accessibilityTrusted = trusted }
+        }
     }
 
-    private var commandList: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(readyCommands) { item in
-                commandRow(item)
-            }
-            if !missingCommandNames.isEmpty {
-                Text(missingCommandNames + " 没有安装")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Ink.mute)
-            }
-            if model.commandID == "custom" {
-                TextField("命令的完整路径", text: $model.commandPath)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .onSubmit { model.chooseCommand("custom") }
-            } else {
-                Button("使用其他命令") { model.chooseCommand("custom") }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 13, weight: .medium))
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Vellum")
+                    .font(.system(size: 32, weight: .semibold, design: .serif))
                     .foregroundStyle(Ink.ink)
+                Spacer()
+                Text(accessibilityTrusted ? "可用" : "需要权限")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(accessibilityTrusted ? Ink.brass : Ink.warn)
             }
-            Text("每次只问这一句，不接着终端里的上一轮。命令自己负责登录。")
-                .font(.system(size: 12))
-                .foregroundStyle(Ink.mute)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                QuietButton(title: model.isTesting ? "正在问…" : "试一次", prominent: true) {
-                    model.testConnection()
+            if !accessibilityTrusted {
+                QuietButton(title: "打开辅助功能", prominent: true) { openAccessibilitySettings() }
+            }
+        }
+    }
+
+    private var languageRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("翻译")
+                Spacer()
+                Chip(title: model.paused ? "继续" : "暂停", selected: model.paused) {
+                    model.togglePaused()
                 }
-                .disabled(model.isTesting)
+            }
+            FlowLayout(spacing: 8) {
+                ForEach(languages, id: \.self) { language in
+                    Chip(title: language, selected: model.targetLanguage == language) {
+                        model.setLanguage(language)
+                    }
+                }
+            }
+        }
+    }
+
+    private var commandSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("命令")
+                Spacer()
                 Button("重新查找") { model.refreshCommands() }
                     .buttonStyle(.plain)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Ink.ink)
-                Spacer(minLength: 0)
             }
-            if !model.testState.isEmpty {
-                Text(model.testState)
-                    .font(.system(size: 13))
-                    .foregroundStyle(model.testState == "已连通" ? Ink.brass : (model.testState.hasPrefix("正在") ? Ink.mute : Ink.warn))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var apiFields: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(model.keyStatus)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Ink.ink)
-            paperField("接口地址", text: $model.endpoint)
-            paperField("模型", text: $model.modelID)
-            SecureField("自己的密钥，留空就用保险库", text: $model.typedKey)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            Text("新密钥只留在这台 Mac 的钥匙串里。")
-                .font(.system(size: 12))
-                .foregroundStyle(Ink.mute)
-            HStack(spacing: 8) {
-                QuietButton(title: "保存", prominent: true) { model.saveSettings() }
-                Button("改回保险库") { model.useVaultKey() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 13, weight: .medium))
+            if readyCommands.isEmpty {
+                Text("还没有找到命令。")
+                    .font(.system(size: 14))
                     .foregroundStyle(Ink.ink)
-                QuietButton(title: model.isTesting ? "正在试…" : "试一次", prominent: false) {
-                    model.testConnection()
-                }
-                .disabled(model.isTesting)
             }
+            FlowLayout(spacing: 8) {
+                ForEach(readyCommands) { item in
+                    Chip(title: item.name, selected: model.commandID == item.id) {
+                        model.chooseCommand(item.id)
+                    }
+                }
+                Chip(title: "其他", selected: model.commandID == "custom") {
+                    model.chooseCommand("custom")
+                }
+            }
+            if model.commandID == "custom" {
+                TextField("命令路径", text: Binding(
+                    get: { model.commandPath },
+                    set: { model.setCommandPath($0) }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 14))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private func modelSection(_ command: CLICommand) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("模型")
+            ScrollView {
+                FlowLayout(spacing: 8) {
+                    ForEach(command.familyTitles, id: \.self) { title in
+                        Chip(title: title, selected: command.option(for: model.modelID)?.title == title) {
+                            model.applyModel(title: title)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 68)
+        }
+    }
+
+    private var speedSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("速度")
+            FlowLayout(spacing: 8) {
+                ForEach(speeds, id: \.0) { speed in
+                    Chip(title: speed.1, selected: currentEffort == speed.0) {
+                        model.applySpeed(speed.0)
+                    }
+                }
+            }
+        }
+    }
+
+    private var currentEffort: String {
+        if let command = activeCommand, command.effortInSlug {
+            return command.option(for: model.modelID)?.effort ?? model.effort
+        }
+        return model.effort
+    }
+
+    private var testRow: some View {
+        HStack(spacing: 12) {
+            QuietButton(title: model.isTesting ? "正在试" : "试一次", prominent: true) {
+                model.testConnection()
+            }
+            .disabled(model.isTesting)
             if !model.testState.isEmpty {
                 Text(model.testState)
-                    .font(.system(size: 13))
-                    .foregroundStyle(model.testState == "已连通" || model.testState == "已保存" ? Ink.brass : (model.testState.hasPrefix("正在") ? Ink.mute : Ink.warn))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(model.testState == "已连通" ? Ink.brass : Ink.mute)
+                    .lineLimit(2)
             }
         }
     }
 
-    private func commandRow(_ item: CLICommand) -> some View {
-        let usable = item.isInstalled || item.id == "custom"
-        let selected = model.commandID == item.id && usable
-        return Button {
-            guard usable else { return }
-            model.chooseCommand(item.id)
-        } label: {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(usable ? Ink.ink : Ink.mute)
-                    Text(rowDetail(item))
-                        .font(.system(size: 11))
-                        .foregroundStyle(Ink.mute)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer(minLength: 8)
-                Text(selected ? "使用中" : (usable ? "可选" : "没有"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(selected ? Ink.brass : Ink.mute)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(selected ? 0.62 : 0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(selected ? Ink.brass : Ink.line, lineWidth: selected ? 1.5 : 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .disabled(!usable)
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Ink.brass)
     }
+}
 
-    private func rowDetail(_ item: CLICommand) -> String {
-        if item.id == "custom" { return "把提示交给你自己的程序" }
-        if item.isInstalled, let path = item.path { return path }
-        return "这台电脑上没有"
-    }
+private struct Chip: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
 
-    private func choiceChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    var body: some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(selected ? Color(red: 0.98, green: 0.96, blue: 0.92) : Ink.ink)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(selected ? Ink.brass : Color.black.opacity(0.045), in: Capsule())
+                .padding(.vertical, 7)
+                .background(selected ? Ink.brass : Color.white.opacity(0.78), in: Capsule())
+                .overlay(Capsule().stroke(selected ? Color.clear : Ink.line, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func paperField(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
-            .textFieldStyle(.plain)
-            .font(.system(size: 13))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 428
+        let rows = rows(for: subviews, width: width)
+        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(rows.count - 1, 0))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = rows(for: subviews, width: bounds.width)
+        var y = bounds.minY
+        var index = 0
+        for row in rows {
+            var x = bounds.minX
+            for size in row.sizes {
+                subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+                index += 1
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private func rows(for subviews: Subviews, width: CGFloat) -> [(sizes: [CGSize], height: CGFloat)] {
+        var rows: [(sizes: [CGSize], height: CGFloat)] = []
+        var current: [CGSize] = []
+        var rowWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            let next = rowWidth == 0 ? size.width : rowWidth + spacing + size.width
+            if !current.isEmpty, next > width {
+                rows.append((current, rowHeight))
+                current = [size]
+                rowWidth = size.width
+                rowHeight = size.height
+            } else {
+                current.append(size)
+                rowWidth = next
+                rowHeight = max(rowHeight, size.height)
+            }
+        }
+        if !current.isEmpty { rows.append((current, rowHeight)) }
+        return rows
     }
 }

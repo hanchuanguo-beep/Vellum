@@ -19,13 +19,16 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Vellum</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>0.2.0</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>0.5.0</string>
+<key>CFBundleShortVersionString</key><string>0.5.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
-<key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSAccessibilityUsageDescription</key><string>读取你选中的文字，用来翻译、解释和发音。</string>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+if security find-certificate -c "Vellum Local" "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+  codesign --force --deep --sign "Vellum Local" "$APP"
+else
+  codesign --force --deep --sign - "$APP"
+fi
 printf 'Built %s\n' "$PWD/$APP"

@@ -2,6 +2,12 @@ import Foundation
 
 /// A small, explicit registry for headless AI CLIs. The app never runs a shell
 /// command, so selected text is passed as one argument or through stdin.
+struct ModelOption: Equatable, Sendable, Hashable {
+    let slug: String
+    let title: String
+    let effort: String
+}
+
 struct CLICommand: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
@@ -9,7 +15,34 @@ struct CLICommand: Identifiable, Equatable, Sendable {
     let summary: String
     let argumentMode: ArgumentMode
     let outputMode: OutputMode
+    let fastModel: String?
+    let effortInSlug: Bool
+    let modelOptions: [ModelOption]
     var path: String?
+
+    func option(for slug: String) -> ModelOption? {
+        modelOptions.first { $0.slug == slug }
+    }
+
+    func slug(title: String, effort: String) -> String? {
+        if effortInSlug {
+            return modelOptions.first { $0.title == title && $0.effort == effort }?.slug
+                ?? modelOptions.first { $0.title == title && $0.effort == "low" }?.slug
+                ?? modelOptions.first { $0.title == title }?.slug
+        }
+        return modelOptions.first { $0.title == title }?.slug
+    }
+
+    var familyTitles: [String] {
+        var titles: [String] = []
+        if let fastModel, let fastTitle = option(for: fastModel)?.title {
+            titles.append(fastTitle)
+        }
+        for option in modelOptions where !titles.contains(option.title) {
+            titles.append(option.title)
+        }
+        return titles
+    }
 
     enum ArgumentMode: String, Sendable {
         case promptArgument
@@ -37,13 +70,42 @@ enum CLIRegistry {
     ]
 
     static let definitions: [CLICommand] = [
-        CLICommand(id: "custom", name: "自定义命令", executable: "", summary: "把完整提示通过标准输入交给你的程序", argumentMode: .standardInput, outputMode: .plain),
-        CLICommand(id: "agy", name: "Antigravity", executable: "agy", summary: "Google 账号的无界面调用", argumentMode: .promptArgument, outputMode: .jsonLines),
-        CLICommand(id: "codex", name: "Codex CLI", executable: "codex", summary: "Codex 的一次性任务模式", argumentMode: .promptArgument, outputMode: .jsonLines),
-        CLICommand(id: "claude", name: "Claude Code", executable: "claude", summary: "Claude Code 的打印模式", argumentMode: .promptArgument, outputMode: .plain),
-        CLICommand(id: "copilot", name: "GitHub Copilot", executable: "copilot", summary: "Copilot 的提示模式", argumentMode: .promptArgument, outputMode: .plain),
-        CLICommand(id: "opencode", name: "OpenCode", executable: "opencode", summary: "OpenCode 的一次性运行模式", argumentMode: .promptArgument, outputMode: .jsonLines)
+        CLICommand(id: "custom", name: "其他", executable: "", summary: "", argumentMode: .standardInput, outputMode: .plain, fastModel: nil, effortInSlug: false, modelOptions: []),
+        CLICommand(id: "agy", name: "Antigravity", executable: "agy", summary: "", argumentMode: .promptArgument, outputMode: .jsonLines, fastModel: "gemini-4-hydrogen-low", effortInSlug: true, modelOptions: agyModels),
+        CLICommand(id: "codex", name: "Codex", executable: "codex", summary: "", argumentMode: .promptArgument, outputMode: .jsonLines, fastModel: "gpt-6-luna", effortInSlug: false, modelOptions: codexModels),
+        CLICommand(id: "claude", name: "Claude", executable: "claude", summary: "", argumentMode: .promptArgument, outputMode: .plain, fastModel: nil, effortInSlug: false, modelOptions: []),
+        CLICommand(id: "copilot", name: "Copilot", executable: "copilot", summary: "", argumentMode: .promptArgument, outputMode: .plain, fastModel: nil, effortInSlug: false, modelOptions: []),
+        CLICommand(id: "opencode", name: "OpenCode", executable: "opencode", summary: "", argumentMode: .promptArgument, outputMode: .jsonLines, fastModel: nil, effortInSlug: false, modelOptions: [])
     ]
+
+    /// Names come from `agy models` on this machine. Low is the fast effort.
+    private static let agyModels: [ModelOption] = [
+        ("Hydrogen", "gemini-4-hydrogen"),
+        ("Neon", "gemini-4-neon"),
+        ("Helium", "gemini-helium"),
+        ("Carbon", "gemini-4-carbon"),
+        ("Sonnet", "claude-sonnet-5-5"),
+        ("Opus", "claude-opus-5-5")
+    ].flatMap { title, prefix in
+        ["low", "medium", "high"].map { effort in
+            ModelOption(slug: "\(prefix)-\(effort)", title: title, effort: effort)
+        }
+    }
+
+    /// Visible Codex models from `codex debug models`. Hidden catalog entries stay out.
+    private static let codexModels: [ModelOption] = [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("gpt-6-astra", "GPT-6 Astra"),
+        ("gpt-6-sol", "GPT-6 Sol"),
+        ("gpt-6-luna", "GPT-6 Luna"),
+        ("gpt-5.6-sol", "GPT-5.6 Sol"),
+        ("gpt-5.6-terra", "GPT-5.6 Terra"),
+        ("gpt-5.6-luna", "GPT-5.6 Luna")
+    ].map { ModelOption(slug: $0.0, title: $0.1, effort: "") }
 
     static func installed() -> [CLICommand] {
         definitions.map { item in
@@ -76,31 +138,48 @@ enum CLIRegistry {
         return nil
     }
 
-    static func command(id: String, prompt: String, path: String? = nil) -> (path: String, arguments: [String], stdin: String)? {
+    static func command(id: String, prompt: String, path: String? = nil, modelID: String = "", effort: String = "low") -> (path: String, arguments: [String], stdin: String)? {
         guard let definition = definitions.first(where: { $0.id == id }) else { return nil }
         if id == "custom" {
             guard let path, FileManager.default.isExecutableFile(atPath: path) else { return nil }
             return (path, [], prompt)
         }
         guard let executable = executable(for: definition, explicitPath: path) else { return nil }
+        let requested = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = requested.isEmpty ? (definition.fastModel ?? "") : requested
         let arguments: [String]
         switch id {
         case "agy":
-            // Explanations are short reading tasks. Disable extended reasoning
-            // and use the fast Neon model to avoid paying a long thinking delay.
-            arguments = ["--sandbox", "--effort", "low", "--model", "gemini-4-neon-low", "--output-format", "json", "--disable-slash-commands", "--print=\(prompt)"]
+            let chosen = model.isEmpty ? "gemini-4-hydrogen-low" : model
+            let level = splitModel(chosen).thought
+            arguments = ["--sandbox", "--effort", level, "--output-format", "json", "--print-timeout", "30s", "--disable-slash-commands", "--model", chosen, "--print=\(prompt)"]
         case "codex":
-            arguments = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--config", "approval_policy=\"never\"", prompt]
+            let level = normalizedEffort(effort.isEmpty ? "low" : effort)
+            arguments = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--config", "approval_policy=\"never\"", "--effort", level, "--service-tier", "fast"] + (model.isEmpty ? [] : ["--model", model]) + [prompt]
         case "claude":
-            arguments = ["-p", prompt]
+            arguments = ["-p"] + (model.isEmpty ? [] : ["--model", model]) + [prompt]
         case "copilot":
-            arguments = ["-p", prompt]
+            arguments = ["-p"] + (model.isEmpty ? [] : ["--model", model]) + [prompt]
         case "opencode":
-            arguments = ["run", "--format", "json", prompt]
+            arguments = ["run", "--format", "json"] + (model.isEmpty ? [] : ["--model", model]) + [prompt]
         default:
             arguments = []
         }
         return (executable, arguments, definition.argumentMode == .standardInput ? prompt : "")
+    }
+
+    static func splitModel(_ model: String) -> (base: String, thought: String) {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pairs = [("-xhigh", "xhigh"), ("-high", "high"), ("-medium", "medium"), ("-low", "low")]
+        for (suffix, thought) in pairs where trimmed.hasSuffix(suffix) {
+            let base = String(trimmed.dropLast(suffix.count))
+            if !base.isEmpty { return (base, thought) }
+        }
+        return (trimmed.isEmpty ? "gemini-4-hydrogen" : trimmed, "low")
+    }
+
+    private static func normalizedEffort(_ effort: String) -> String {
+        ["low", "medium", "high"].contains(effort) ? effort : "low"
     }
 
     static func inferredID(for path: String) -> String? {

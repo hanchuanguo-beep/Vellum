@@ -86,6 +86,31 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(invocation?.arguments.first, "--sandbox")
     }
 
+    func testAntigravityKeepsTheChosenModelAndSpeed() {
+        let invocation = CLIRegistry.command(id: "agy", prompt: "hi", modelID: "gemini-4-neon-high")
+        let args = invocation?.arguments ?? []
+        XCTAssertEqual(args[args.firstIndex(of: "--effort")! + 1], "high")
+        XCTAssertEqual(args[args.firstIndex(of: "--model")! + 1], "gemini-4-neon-high")
+        let parts = CLIRegistry.splitModel("claude-opus-5-5-low")
+        XCTAssertEqual(parts.base, "claude-opus-5-5")
+        XCTAssertEqual(parts.thought, "low")
+    }
+
+    func testCodexKeepsTheChosenModelAndSpeed() {
+        let invocation = CLIRegistry.command(id: "codex", prompt: "hi", modelID: "gpt-6-luna", effort: "medium")
+        let args = invocation?.arguments ?? []
+        XCTAssertEqual(args[args.firstIndex(of: "--model")! + 1], "gpt-6-luna")
+        XCTAssertEqual(args[args.firstIndex(of: "--effort")! + 1], "medium")
+        XCTAssertTrue(args.contains("--service-tier"))
+        XCTAssertEqual(args[args.firstIndex(of: "--service-tier")! + 1], "fast")
+    }
+
+    func testFastModelIsFirstInThePicker() {
+        let agy = CLIRegistry.definitions.first { $0.id == "agy" }
+        XCTAssertEqual(agy?.familyTitles.first, "Hydrogen")
+        XCTAssertEqual(agy?.fastModel, "gemini-4-hydrogen-low")
+    }
+
     func testSpeechLanguage() {
         XCTAssertEqual(TextPolicy.speechLanguage(for: "apple"), "en-US")
         XCTAssertEqual(TextPolicy.speechLanguage(for: "向量数据库"), "zh-CN")

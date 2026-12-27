@@ -20,6 +20,7 @@ struct ChatSettings: Equatable {
     var useCommand: Bool
     var commandID: String
     var commandPath: String
+    var effort: String
     var maxTokens: Int
 }
 
@@ -54,7 +55,7 @@ enum ChatClient {
         guard let url = TextPolicy.completionsURL(from: settings.endpoint) else { throw ChatFailure.badURL }
         let model = settings.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: [String: Any] = [
-            "model": model.isEmpty ? "deepseek-flash" : model,
+            "model": model.isEmpty ? "default" : model,
             "messages": messages.map { ["role": $0.role, "content": $0.content] },
             "stream": true,
             "thinking": ["type": "disabled"],
@@ -113,7 +114,7 @@ enum ChatClient {
         let commandID = settings.commandID == "custom" && !explicitPath.isEmpty
             ? (CLIRegistry.inferredID(for: explicitPath) ?? settings.commandID)
             : settings.commandID
-        guard let invocation = CLIRegistry.command(id: commandID, prompt: prompt, path: path) else {
+        guard let invocation = CLIRegistry.command(id: commandID, prompt: prompt, path: path, modelID: settings.modelID, effort: settings.effort) else {
             if !explicitPath.isEmpty && !FileManager.default.isExecutableFile(atPath: explicitPath) {
                 throw ChatFailure.command("找不到这个命令。")
             }
@@ -121,7 +122,7 @@ enum ChatClient {
         }
         let runner = CommandRunner()
         if commandID == "agy" {
-            let stream = try await AntigravityACP.shared.prompt(prompt, executablePath: invocation.path)
+            let stream = try await AntigravityACP.shared.prompt(prompt, executablePath: invocation.path, model: settings.modelID)
             for try await piece in stream {
                 continuation.yield(piece)
             }
@@ -279,7 +280,7 @@ extension ChatFailure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingKey:
-            return "还没有可用的 DeepSeek 密钥。"
+            return "还没有接上回答的命令。"
         case .badURL:
             return "接口地址不对。"
         case .status(let code, let message):

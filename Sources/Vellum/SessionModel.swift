@@ -36,12 +36,13 @@ final class SessionModel: ObservableObject {
     @Published var paused = false
     @Published var anchor = NSPoint(x: 80, y: 80)
 
-    @Published var endpoint = "https://api.deepseek.com"
-    @Published var modelID = "deepseek-flash"
+    @Published var endpoint = ""
+    @Published var modelID = ""
+    @Published var effort = "low"
     @Published var targetLanguage = "中文"
     @Published var commandID = "custom"
     @Published var commandPath = ""
-    @Published var useCommand = false
+    @Published var useCommand = true
     @Published var installedCommands: [CLICommand] = []
     @Published var typedKey = ""
     @Published var keyStatus = ""
@@ -61,17 +62,22 @@ final class SessionModel: ObservableObject {
         let defaults = UserDefaults.standard
         endpoint = defaults.string(forKey: "vellum.endpoint") ?? endpoint
         modelID = defaults.string(forKey: "vellum.modelID") ?? modelID
+        effort = defaults.string(forKey: "vellum.effort") ?? effort
+        if !["low", "medium", "high"].contains(effort) { effort = "low" }
         targetLanguage = defaults.string(forKey: "vellum.targetLanguage") ?? targetLanguage
         commandID = defaults.string(forKey: "vellum.commandID") ?? commandID
         commandPath = defaults.string(forKey: "vellum.commandPath") ?? ""
         if commandID == "custom", let inferred = CLIRegistry.inferredID(for: commandPath) {
             commandID = inferred
         }
+        if modelID.lowercased().hasPrefix("deepseek") {
+            modelID = ""
+        }
         let hasSavedCommandChoice = defaults.object(forKey: "vellum.useCommand") != nil
-        useCommand = defaults.bool(forKey: "vellum.useCommand")
+        useCommand = true
         paused = defaults.bool(forKey: "vellum.paused")
         refreshCommands()
-        if !hasSavedCommandChoice,
+        if (!hasSavedCommandChoice || commandID == "custom" && commandPath.isEmpty),
            let preferred = ["agy", "codex"].compactMap({ id in
                installedCommands.first(where: { $0.id == id && $0.isInstalled })
            }).first,
@@ -79,6 +85,18 @@ final class SessionModel: ObservableObject {
             useCommand = true
             commandID = preferred.id
             commandPath = path
+            modelID = preferred.fastModel ?? ""
+        }
+        let modelChosen = defaults.bool(forKey: "vellum.modelChosen")
+        if let selected = installedCommands.first(where: { $0.id == commandID && $0.isInstalled }) {
+            let missing = modelID.isEmpty || selected.option(for: modelID) == nil
+            if (missing || !modelChosen), let fast = selected.fastModel, !fast.isEmpty {
+                modelID = fast
+                let parsed = selected.option(for: fast)?.effort ?? ""
+                effort = parsed.isEmpty ? "low" : parsed
+            } else if selected.effortInSlug, let parsed = selected.option(for: modelID)?.effort, !parsed.isEmpty {
+                effort = parsed
+            }
         }
         refreshKeyStatus()
     }
@@ -202,7 +220,7 @@ final class SessionModel: ObservableObject {
     }
 
     func setUseCommand(_ value: Bool) {
-        useCommand = value
+        useCommand = true
         testState = ""
         persist()
     }
@@ -229,8 +247,70 @@ final class SessionModel: ObservableObject {
         } else {
             commandPath = ""
         }
+        if let item = installedCommands.first(where: { $0.id == id }),
+           let fast = item.fastModel, !fast.isEmpty {
+            modelID = fast
+            let parsed = item.option(for: fast)?.effort ?? ""
+            effort = parsed.isEmpty ? "low" : parsed
+        } else {
+            modelID = ""
+            effort = "low"
+        }
         testState = ""
         persist()
+    }
+
+    func applyModel(title: String) {
+        guard let item = selectedCommand,
+              let slug = item.slug(title: title, effort: effort) else { return }
+        modelID = slug
+        if item.effortInSlug, let parsed = item.option(for: slug)?.effort, !parsed.isEmpty {
+            effort = parsed
+        }
+        UserDefaults.standard.set(true, forKey: "vellum.modelChosen")
+        testState = ""
+        persist()
+    }
+
+    func applySpeed(_ value: String) {
+        guard ["low", "medium", "high"].contains(value) else { return }
+        effort = value
+        if let item = selectedCommand, item.effortInSlug,
+           let title = item.option(for: modelID)?.title,
+           let slug = item.slug(title: title, effort: value) {
+            modelID = slug
+        }
+        UserDefaults.standard.set(true, forKey: "vellum.modelChosen")
+        testState = ""
+        persist()
+    }
+
+    func chooseFastestModel() {
+        guard let item = installedCommands.first(where: { $0.id == commandID }),
+              let fast = item.fastModel, !fast.isEmpty else { return }
+        modelID = fast
+        let parsed = item.option(for: fast)?.effort ?? ""
+        effort = parsed.isEmpty ? "low" : parsed
+        persist()
+        testState = ""
+    }
+
+    func setModel(_ value: String) {
+        modelID = value
+        persist()
+    }
+
+    func setCommandPath(_ value: String) {
+        commandPath = value
+        persist()
+    }
+
+    var selectedCommand: CLICommand? {
+        installedCommands.first(where: { $0.id == commandID })
+    }
+
+    var selectedModelOptions: [ModelOption] {
+        selectedCommand?.modelOptions ?? []
     }
 
     func useVaultKey() {
@@ -244,7 +324,7 @@ final class SessionModel: ObservableObject {
         if KeychainStore.load() != nil {
             keyStatus = "使用你在这里保存的密钥"
         } else if VaultSecrets.deepSeekKey() != nil {
-            keyStatus = "已接上保险库里的 DeepSeek"
+            keyStatus = "保险库里有密钥"
         } else {
             keyStatus = "还没有密钥"
         }
@@ -253,7 +333,7 @@ final class SessionModel: ObservableObject {
     func testConnection() {
         guard !isTesting else { return }
         isTesting = true
-        testState = useCommand ? "正在问这个命令，通常要十几秒。" : "正在试接口…"
+        testState = "正在试"
         let settings = currentSettings(maxTokens: 32)
         Task { @MainActor in
             defer { self.isTesting = false }
@@ -360,6 +440,7 @@ final class SessionModel: ObservableObject {
         let defaults = UserDefaults.standard
         defaults.set(endpoint, forKey: "vellum.endpoint")
         defaults.set(modelID, forKey: "vellum.modelID")
+        defaults.set(effort, forKey: "vellum.effort")
         defaults.set(targetLanguage, forKey: "vellum.targetLanguage")
         defaults.set(commandID, forKey: "vellum.commandID")
         defaults.set(commandPath, forKey: "vellum.commandPath")
@@ -375,6 +456,7 @@ final class SessionModel: ObservableObject {
             useCommand: useCommand,
             commandID: commandID,
             commandPath: commandPath,
+            effort: effort,
             maxTokens: maxTokens
         )
     }

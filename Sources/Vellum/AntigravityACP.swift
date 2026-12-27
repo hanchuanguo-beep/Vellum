@@ -24,9 +24,9 @@ final class AntigravityACP: @unchecked Sendable {
 
     private init() {}
 
-    func prompt(_ text: String, executablePath path: String) async throws -> AsyncThrowingStream<String, Error> {
+    func prompt(_ text: String, executablePath path: String, model: String) async throws -> AsyncThrowingStream<String, Error> {
         try await ensureProcess(path: path)
-        let session = try await newSession()
+        let session = try await newSession(model: model)
         let stream = AsyncThrowingStream<String, Error> { continuation in
             let id = self.reserveID()
             self.lock.lock()
@@ -78,6 +78,9 @@ final class AntigravityACP: @unchecked Sendable {
         process.standardOutput = output
         process.standardError = errors
         try process.run()
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            _ = handle.availableData
+        }
 
         withLock {
             self.process = process
@@ -104,21 +107,26 @@ final class AntigravityACP: @unchecked Sendable {
         )
     }
 
-    private func newSession() async throws -> String {
+    private func newSession(model: String) async throws -> String {
         let result = try await request(
             method: "session/new",
             params: [
                 "cwd": FileManager.default.temporaryDirectory.path,
-                "mcpServers": [],
-                "configOptions": [
-                    ["id": "model", "value": "gemini-4-neon-low"],
-                    ["id": "thought_level", "value": "low"]
-                ]
+                "mcpServers": []
             ]
         )
         guard let session = result["sessionId"] as? String, !session.isEmpty else {
             throw ChatFailure.command("Antigravity 没有建立会话。")
         }
+        let parts = CLIRegistry.splitModel(model)
+        _ = try await request(
+            method: "session/set_config_option",
+            params: ["sessionId": session, "configId": "model", "value": parts.base]
+        )
+        _ = try await request(
+            method: "session/set_config_option",
+            params: ["sessionId": session, "configId": "thought_level", "value": parts.thought]
+        )
         return session
     }
 
@@ -128,13 +136,21 @@ final class AntigravityACP: @unchecked Sendable {
             lock.lock()
             pending[id] = continuation
             lock.unlock()
+            let timer = Task {
+                try? await Task.sleep(for: .seconds(25))
+                let waiter: CheckedContinuation<ResultBox, Error>? = self.withLock {
+                    self.pending.removeValue(forKey: id)
+                }
+                waiter?.resume(throwing: ChatFailure.command("命令没有在时间内回答。"))
+            }
             do {
                 try send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
             } catch {
-                lock.lock()
-                pending.removeValue(forKey: id)
-                lock.unlock()
-                continuation.resume(throwing: error)
+                timer.cancel()
+                let waiter: CheckedContinuation<ResultBox, Error>? = self.withLock {
+                    self.pending.removeValue(forKey: id)
+                }
+                waiter?.resume(throwing: error)
             }
         }
         return box.value
@@ -196,10 +212,15 @@ final class AntigravityACP: @unchecked Sendable {
             let waiter = pending.removeValue(forKey: id)
             lock.unlock()
             if let waiter {
-                if let error = object["error"] as? JSON {
-                    waiter.resume(throwing: ChatFailure.command(error["message"] as? String ?? "Antigravity 请求失败。"))
-                } else {
-                    waiter.resume(returning: ResultBox(value: (object["result"] as? JSON) ?? [:]))
+                let failure = (object["error"] as? JSON)?["message"] as? String
+                let box = ResultBox(value: (object["result"] as? JSON) ?? [:])
+                // Resume off the pipe callback. Resuming inline blocks the next reply.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let failure {
+                        waiter.resume(throwing: ChatFailure.command(failure.isEmpty ? "Antigravity 请求失败。" : failure))
+                    } else {
+                        waiter.resume(returning: box)
+                    }
                 }
             }
         }
