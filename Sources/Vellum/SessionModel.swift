@@ -111,6 +111,7 @@ final class SessionModel: ObservableObject {
             return
         }
         stop()
+        AntigravityACP.shared.endConversation(sessionID)
         sessionID = UUID()
         selectedText = clean
         contextText = context?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -121,6 +122,8 @@ final class SessionModel: ObservableObject {
         anchor = point
         phase = .bar
         onPresent?()
+        // Keep the HTTP/2 socket warm without sending any user text so clicking Translate is instant.
+        Task { await FastTranslator.shared.prewarm() }
     }
 
     func showPermission(at point: NSPoint) {
@@ -147,6 +150,7 @@ final class SessionModel: ObservableObject {
     func dismiss() {
         noticeID += 1
         stop()
+        AntigravityACP.shared.endConversation(sessionID)
         phase = .idle
         onPresent?()
     }
@@ -158,6 +162,7 @@ final class SessionModel: ObservableObject {
             return
         }
         stop()
+        AntigravityACP.shared.endConversation(sessionID)
         sessionID = UUID()
         answer = ""
         turns = []
@@ -166,7 +171,11 @@ final class SessionModel: ObservableObject {
         activeAction = action
         phase = .card
         onPresent?()
-        stream(action: action, into: .primary)
+        if action == .translate {
+            fastTranslate()
+        } else {
+            stream(action: action, into: .primary)
+        }
     }
 
     func ask() {
@@ -186,7 +195,11 @@ final class SessionModel: ObservableObject {
         switch lastTarget {
         case .primary:
             answer = ""
-            stream(action: activeAction == .speak ? .explain : activeAction, into: .primary)
+            if activeAction == .translate {
+                fastTranslate()
+            } else {
+                stream(action: activeAction == .speak ? .explain : activeAction, into: .primary)
+            }
         case .followUp(let index):
             guard turns.indices.contains(index) else { return }
             var turn = turns[index]
@@ -262,11 +275,12 @@ final class SessionModel: ObservableObject {
     }
 
     func prewarmIfNeeded() {
+        Task { await FastTranslator.shared.prewarm() }
         guard useCommand, commandID == "agy" else { return }
         let explicit = commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let definition = CLIRegistry.definitions.first(where: { $0.id == "agy" }),
               let path = CLIRegistry.executable(for: definition, explicitPath: explicit.isEmpty ? nil : explicit) else { return }
-        AntigravityACP.shared.prewarm(executablePath: path)
+        AntigravityACP.shared.prewarm(executablePath: path, model: modelID)
     }
 
     func applyModel(title: String) {
@@ -279,6 +293,7 @@ final class SessionModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: "vellum.modelChosen")
         testState = ""
         persist()
+        prewarmIfNeeded()
     }
 
     func applySpeed(_ value: String) {
@@ -292,6 +307,7 @@ final class SessionModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: "vellum.modelChosen")
         testState = ""
         persist()
+        prewarmIfNeeded()
     }
 
     func chooseFastestModel() {
@@ -302,6 +318,7 @@ final class SessionModel: ObservableObject {
         effort = parsed.isEmpty ? "low" : parsed
         persist()
         testState = ""
+        prewarmIfNeeded()
     }
 
     func setModel(_ value: String) {
@@ -367,21 +384,51 @@ final class SessionModel: ObservableObject {
         if paused { dismiss() }
     }
 
+    private func fastTranslate() {
+        requestID += 1
+        let request = requestID
+        let session = sessionID
+        let sourceText = selectedText
+        let target = targetLanguage
+        lastTarget = .primary
+        activeAction = .translate
+        isLoading = true
+        errorText = nil
+        task?.cancel()
+        task = Task { @MainActor in
+            do {
+                let translated = try await FastTranslator.shared.translate(sourceText, preferredTarget: target)
+                guard !Task.isCancelled, self.requestID == request, self.sessionID == session else { return }
+                self.answer = translated
+                self.isLoading = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.requestID == request, self.sessionID == session else { return }
+                self.isLoading = false
+                self.errorText = (error as? LocalizedError)?.errorDescription
+                    ?? (error as NSError).localizedDescription
+            }
+        }
+    }
+
     private func stream(action: WordAction, into target: StreamTarget) {
         requestID += 1
         let request = requestID
         let session = sessionID
         lastTarget = target
-        lastActionHolder(action)
+        if case .primary = target {
+            lastActionHolder(action)
+        }
         isLoading = true
         errorText = nil
-        let messages = buildMessages(action: action)
         let settings = currentSettings(maxTokens: action == .translate ? 240 : 360)
+        let messages = buildMessages(action: action, target: target, settings: settings)
         task?.cancel()
         task = Task { @MainActor in
             var count = 0
             do {
-                for try await piece in ChatClient.stream(messages, settings: settings) {
+                for try await piece in ChatClient.stream(messages, settings: settings, conversationID: session) {
                     if Task.isCancelled || self.requestID != request || self.sessionID != session { return }
                     count += piece.count
                     self.append(piece, to: target)
@@ -428,13 +475,24 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    private func buildMessages(action: WordAction) -> [ChatMessage] {
+    private func buildMessages(action: WordAction, target: StreamTarget, settings: ChatSettings) -> [ChatMessage] {
+        // When continuing an existing warm Antigravity ACP conversation, only send the new
+        // follow-up question so the live session keeps its KV cache without replaying history.
+        if case .followUp(let index) = target,
+           turns.indices.contains(index),
+           settings.useCommand,
+           let agyPath = resolvedAgyPath(settings: settings),
+           AntigravityACP.shared.hasSession(for: sessionID, executablePath: agyPath) {
+            return [ChatMessage(role: "user", content: TextPolicy.followUpDirective(turns[index].question))]
+        }
+
         var list = [
             ChatMessage(role: "system", content: TextPolicy.systemPrompt(action: action, language: targetLanguage)),
             ChatMessage(role: "user", content: TextPolicy.userPrompt(action: action, selection: selectedText, context: action == .translate ? nil : contextText))
         ]
         if !answer.isEmpty {
-            list.append(ChatMessage(role: "assistant", content: answer))
+            let prefix = activeAction == .translate ? "快速译文：\n" : ""
+            list.append(ChatMessage(role: "assistant", content: prefix + answer))
         }
         for turn in turns {
             list.append(ChatMessage(role: "user", content: turn.question))
@@ -443,6 +501,16 @@ final class SessionModel: ObservableObject {
             }
         }
         return list
+    }
+
+    private func resolvedAgyPath(settings: ChatSettings) -> String? {
+        let explicit = settings.commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveID = settings.commandID == "custom" && !explicit.isEmpty
+            ? (CLIRegistry.inferredID(for: explicit) ?? settings.commandID)
+            : settings.commandID
+        guard effectiveID == "agy",
+              let definition = CLIRegistry.definitions.first(where: { $0.id == "agy" }) else { return nil }
+        return CLIRegistry.executable(for: definition, explicitPath: explicit.isEmpty ? nil : explicit)
     }
 
     private func persist() {

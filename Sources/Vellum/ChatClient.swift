@@ -25,12 +25,16 @@ struct ChatSettings: Equatable {
 }
 
 enum ChatClient {
-    static func stream(_ messages: [ChatMessage], settings: ChatSettings) -> AsyncThrowingStream<String, Error> {
+    static func stream(
+        _ messages: [ChatMessage],
+        settings: ChatSettings,
+        conversationID: UUID? = nil
+    ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     if settings.useCommand {
-                        try await streamCommand(messages, settings: settings, continuation: continuation)
+                        try await streamCommand(messages, settings: settings, conversationID: conversationID, continuation: continuation)
                     } else {
                         try await streamAPI(messages, settings: settings, continuation: continuation)
                     }
@@ -106,9 +110,15 @@ enum ChatClient {
     private static func streamCommand(
         _ messages: [ChatMessage],
         settings: ChatSettings,
+        conversationID: UUID?,
         continuation: AsyncThrowingStream<String, Error>.Continuation
     ) async throws {
-        let prompt = messages.map { "\($0.role):\n\($0.content)" }.joined(separator: "\n\n")
+        let prompt: String
+        if messages.count == 1, messages[0].role == "user" {
+            prompt = messages[0].content
+        } else {
+            prompt = messages.map { "\($0.role):\n\($0.content)" }.joined(separator: "\n\n")
+        }
         let explicitPath = settings.commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = explicitPath.isEmpty ? nil : explicitPath
         let commandID = settings.commandID == "custom" && !explicitPath.isEmpty
@@ -122,7 +132,12 @@ enum ChatClient {
         }
         let runner = CommandRunner()
         if commandID == "agy" {
-            let stream = try await AntigravityACP.shared.prompt(prompt, executablePath: invocation.path, model: settings.modelID)
+            let stream = try await AntigravityACP.shared.prompt(
+                prompt,
+                executablePath: invocation.path,
+                model: settings.modelID,
+                conversationID: conversationID
+            )
             for try await piece in stream {
                 continuation.yield(piece)
             }

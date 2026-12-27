@@ -1,12 +1,17 @@
 import Foundation
 
 /// Keeps one Antigravity CLI process alive and talks to it over ACP JSON-RPC.
-/// Each Vellum request still gets a fresh ACP session, so selected-text
-/// conversations never leak into one another.
+/// Keeps one pre-configured standby session ready in the background so Explain starts
+/// without waiting for `session/new`, and reuses the active ACP session across follow-up
+/// turns within the same card so prompt caching stays warm.
 final class AntigravityACP: @unchecked Sendable {
     typealias JSON = [String: Any]
     private struct ResultBox: @unchecked Sendable {
         let value: JSON
+    }
+    private struct BoundSession {
+        var id: String
+        var model: String
     }
 
     static let shared = AntigravityACP()
@@ -22,40 +27,89 @@ final class AntigravityACP: @unchecked Sendable {
     private var activeSessionID: String?
     private var promptStream: AsyncThrowingStream<String, Error>.Continuation?
     private var executablePath = ""
-    private var warmedUp = false
-    private var isPrewarming = false
+    private var initTask: Task<Void, Error>?
+    private var initPath = ""
+    private var standbySession: BoundSession?
+    private var standbyPreparing = false
+    private var boundSessions: [UUID: BoundSession] = [:]
+    private var boundOrder: [UUID] = []
+    private let maxBoundSessions = 4
 
     private init() {}
 
-    /// Warms the persistent ACP process and initial session in the background
-    /// so the user's first translation or explanation avoids cold-start latency.
-    func prewarm(executablePath path: String) {
+    /// Warms the persistent ACP process and prepares one pre-configured standby session
+    /// in the background so the user's first AI explanation avoids session setup latency.
+    func prewarm(executablePath path: String, model: String = "gemini-4-hydrogen-low") {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, FileManager.default.isExecutableFile(atPath: trimmed) else { return }
-        let shouldStart = withLock { () -> Bool in
-            if isPrewarming || (process?.isRunning == true && executablePath == trimmed && warmedUp) {
-                return false
+        let effectiveModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-4-hydrogen-low" : model
+
+        // Fast path: if a standby session already exists with a different model, reconfigure it in ~11 ms.
+        let existingToReconfigure: String? = withLock {
+            guard process?.isRunning == true, executablePath == trimmed, let existing = standbySession else {
+                return nil
             }
-            isPrewarming = true
+            return existing.model == effectiveModel ? "" : existing.id
+        }
+        if let existingID = existingToReconfigure {
+            if existingID.isEmpty { return }
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                if (try? await self.configureSession(existingID, model: effectiveModel)) != nil {
+                    self.withLock {
+                        if self.standbySession?.id == existingID {
+                            self.standbySession = BoundSession(id: existingID, model: effectiveModel)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        let shouldPrepare = withLock { () -> Bool in
+            if standbyPreparing { return false }
+            standbyPreparing = true
             return true
         }
-        guard shouldStart else { return }
+        guard shouldPrepare else { return }
+
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
-            defer { self.withLock { self.isPrewarming = false } }
+            defer { self.withLock { self.standbyPreparing = false } }
             do {
                 try await self.ensureProcess(path: trimmed)
-                _ = try await self.request(
-                    method: "session/new",
-                    params: [
-                        "cwd": FileManager.default.temporaryDirectory.path,
-                        "mcpServers": []
-                    ]
-                )
-                self.withLock { self.warmedUp = true }
+                let sessionID = try await self.createConfiguredSession(model: effectiveModel)
+                self.withLock {
+                    if self.executablePath == trimmed, self.standbySession == nil {
+                        self.standbySession = BoundSession(id: sessionID, model: effectiveModel)
+                    }
+                }
             } catch {
                 // Silent best-effort warmup; real requests will retry and surface errors.
             }
+        }
+    }
+
+    func hasSession(for conversationID: UUID, executablePath path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return withLock {
+            process?.isRunning == true
+                && executablePath == trimmed
+                && boundSessions[conversationID] != nil
+        }
+    }
+
+    func endConversation(_ conversationID: UUID) {
+        let removed: BoundSession? = withLock {
+            boundOrder.removeAll { $0 == conversationID }
+            return boundSessions.removeValue(forKey: conversationID)
+        }
+        if let removed {
+            try? send([
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": ["sessionId": removed.id]
+            ])
         }
     }
 
@@ -63,9 +117,14 @@ final class AntigravityACP: @unchecked Sendable {
         stopProcess()
     }
 
-    func prompt(_ text: String, executablePath path: String, model: String) async throws -> AsyncThrowingStream<String, Error> {
+    func prompt(
+        _ text: String,
+        executablePath path: String,
+        model: String,
+        conversationID: UUID? = nil
+    ) async throws -> AsyncThrowingStream<String, Error> {
         try await ensureProcess(path: path)
-        let session = try await newSession(model: model)
+        let session = try await acquireSession(path: path, model: model, conversationID: conversationID)
         let stream = AsyncThrowingStream<String, Error> { continuation in
             let id = self.reserveID()
             self.lock.lock()
@@ -110,15 +169,88 @@ final class AntigravityACP: @unchecked Sendable {
         return stream
     }
 
-    private func ensureProcess(path: String) async throws {
-        let alive = withLock { self.process?.isRunning == true && self.executablePath == path }
-        if alive { return }
+    private func acquireSession(path: String, model: String, conversationID: UUID?) async throws -> String {
+        let effectiveModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-4-hydrogen-low" : model
 
-        stopProcess()
+        // 1. Reuse existing ACP session for follow-up turns within the same card (warm KV cache!).
+        if let conversationID, let existing = withLock({ boundSessions[conversationID] }) {
+            if existing.model != effectiveModel {
+                try await configureSession(existing.id, model: effectiveModel)
+                withLock {
+                    boundSessions[conversationID] = BoundSession(id: existing.id, model: effectiveModel)
+                }
+            }
+            return existing.id
+        }
+
+        // 2. Claim the pre-warmed standby session in 0 ms when available.
+        let takenStandby: BoundSession? = withLock {
+            let s = standbySession
+            standbySession = nil
+            return s
+        }
+        let sessionID: String
+        if let takenStandby {
+            if takenStandby.model != effectiveModel {
+                try await configureSession(takenStandby.id, model: effectiveModel)
+            }
+            sessionID = takenStandby.id
+        } else {
+            sessionID = try await createConfiguredSession(model: effectiveModel)
+        }
+
+        if let conversationID {
+            withLock {
+                boundSessions[conversationID] = BoundSession(id: sessionID, model: effectiveModel)
+                boundOrder.removeAll { $0 == conversationID }
+                boundOrder.append(conversationID)
+                while boundOrder.count > maxBoundSessions {
+                    let evicted = boundOrder.removeFirst()
+                    boundSessions.removeValue(forKey: evicted)
+                }
+            }
+        }
+
+        // Replenish the next standby session in the background so subsequent selections are also 0 ms.
+        prewarm(executablePath: path, model: effectiveModel)
+        return sessionID
+    }
+
+    private func ensureProcess(path: String) async throws {
+        let task: Task<Void, Error> = withLock {
+            if self.process?.isRunning == true, self.executablePath == path, let existing = self.initTask {
+                return existing
+            }
+            if let existing = self.initTask, self.initPath == path {
+                return existing
+            }
+            let created = Task { [weak self] in
+                guard let self else { throw ChatFailure.command("Antigravity CLI 已停止。") }
+                try await self.launchAndInitialize(path: path)
+            }
+            self.initTask = created
+            self.initPath = path
+            return created
+        }
+        do {
+            try await task.value
+        } catch {
+            withLock {
+                if self.initPath == path {
+                    self.initTask = nil
+                    self.initPath = ""
+                }
+            }
+            throw error
+        }
+    }
+
+    private func launchAndInitialize(path: String) async throws {
+        stopProcess(clearInitTask: false)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         // Keep sessions in-process and skip default user skills/customizations so each
-        // isolated session initializes in ~30ms instead of spawning a new worker process.
+        // isolated session avoids extra worker startup and workspace overhead.
         process.arguments = [
             "acp",
             "--sandbox",
@@ -153,7 +285,9 @@ final class AntigravityACP: @unchecked Sendable {
             self.output = output.fileHandleForReading
             self.executablePath = path
             self.nextID = 1
-            self.warmedUp = false
+            self.standbySession = nil
+            self.boundSessions.removeAll()
+            self.boundOrder.removeAll()
             self.readBuffer.removeAll(keepingCapacity: true)
         }
 
@@ -172,12 +306,12 @@ final class AntigravityACP: @unchecked Sendable {
             params: [
                 "protocolVersion": 1,
                 "clientCapabilities": [:],
-                "clientInfo": ["name": "Vellum", "version": "0.5"]
+                "clientInfo": ["name": "Vellum", "version": "0.6"]
             ]
         )
     }
 
-    private func newSession(model: String) async throws -> String {
+    private func createConfiguredSession(model: String) async throws -> String {
         let result = try await request(
             method: "session/new",
             params: [
@@ -185,10 +319,14 @@ final class AntigravityACP: @unchecked Sendable {
                 "mcpServers": []
             ]
         )
-        withLock { self.warmedUp = true }
         guard let session = result["sessionId"] as? String, !session.isEmpty else {
             throw ChatFailure.command("Antigravity 没有建立会话。")
         }
+        try await configureSession(session, model: model)
+        return session
+    }
+
+    private func configureSession(_ session: String, model: String) async throws {
         let parts = CLIRegistry.splitModel(model)
         _ = try await request(
             method: "session/set_config_option",
@@ -198,7 +336,6 @@ final class AntigravityACP: @unchecked Sendable {
             method: "session/set_config_option",
             params: ["sessionId": session, "configId": "thought_level", "value": parts.thought]
         )
-        return session
     }
 
     private func request(method: String, params: JSON) async throws -> JSON {
@@ -351,7 +488,11 @@ final class AntigravityACP: @unchecked Sendable {
         self.promptID = nil
         self.activeSessionID = nil
         self.promptStream = nil
-        self.warmedUp = false
+        self.initTask = nil
+        self.initPath = ""
+        self.standbySession = nil
+        self.boundSessions.removeAll()
+        self.boundOrder.removeAll()
         lock.unlock()
 
         let failure = ChatFailure.command("Antigravity CLI 意外退出了。")
@@ -363,7 +504,7 @@ final class AntigravityACP: @unchecked Sendable {
         stream?.finish(throwing: failure)
     }
 
-    private func stopProcess() {
+    private func stopProcess(clearInitTask: Bool = true) {
         lock.lock()
         let process = self.process
         let output = self.output
@@ -376,7 +517,13 @@ final class AntigravityACP: @unchecked Sendable {
         self.promptID = nil
         self.activeSessionID = nil
         self.promptStream = nil
-        self.warmedUp = false
+        self.standbySession = nil
+        self.boundSessions.removeAll()
+        self.boundOrder.removeAll()
+        if clearInitTask {
+            self.initTask = nil
+            self.initPath = ""
+        }
         lock.unlock()
         output?.readabilityHandler = nil
         let failure = ChatFailure.command("Antigravity CLI 已停止。")

@@ -213,7 +213,7 @@ struct SettingsView: View {
     private var commandSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                sectionTitle("命令")
+                sectionTitle("AI 解释")
                 Spacer()
                 Button("重新查找") { model.refreshCommands() }
                     .buttonStyle(.plain)

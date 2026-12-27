@@ -186,8 +186,15 @@ struct CardView: View {
                 Spacer()
                 if model.isLoading {
                     QuietButton(title: "停止") { model.stop() }
-                } else if model.errorText != nil {
-                    QuietButton(title: "重试") { model.retry() }
+                } else {
+                    if model.errorText != nil {
+                        QuietButton(title: "重试") { model.retry() }
+                    }
+                    if model.activeAction == .translate {
+                        QuietButton(title: "解释") { model.choose(.explain) }
+                    } else {
+                        QuietButton(title: "翻译") { model.choose(.translate) }
+                    }
                 }
                 QuietButton(title: "发音") { model.choose(.speak) }
                 QuietButton(title: "关闭") { model.dismiss() }
@@ -202,7 +209,7 @@ struct CardView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if model.answer.isEmpty && model.isLoading && model.turns.isEmpty {
-                            Text("正在读这句…")
+                            Text(model.activeAction == .translate ? "正在翻译…" : "正在解释…")
                                 .font(.system(size: 16, design: .serif))
                                 .foregroundStyle(Ink.mute)
                         } else {
@@ -218,7 +225,7 @@ struct CardView: View {
                                 Text(turn.question)
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(Ink.mute)
-                                Text(turn.answer.isEmpty && model.isLoading ? "正在读这句…" : turn.answer)
+                                Text(turn.answer.isEmpty && model.isLoading ? "正在思考…" : turn.answer)
                                     .font(.system(size: 16, design: .serif))
                                     .foregroundStyle(Ink.ink)
                                     .lineSpacing(4)

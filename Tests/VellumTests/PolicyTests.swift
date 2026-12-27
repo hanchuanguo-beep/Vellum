@@ -136,4 +136,57 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(TextPolicy.speechLanguage(for: "向量数据库"), "zh-CN")
         XCTAssertEqual(TextPolicy.speechLanguage(for: "インデックス"), "ja-JP")
     }
+
+    func testFastTranslatorResolvesTargetAndAutoFlipsSameLanguage() {
+        XCTAssertEqual(
+            FastTranslator.resolveTarget(for: "ephemeral", preferredTarget: "中文").googleCode,
+            "zh-CN"
+        )
+        XCTAssertEqual(
+            FastTranslator.resolveTarget(for: "划词翻译应该秒出", preferredTarget: "中文").googleCode,
+            "en"
+        )
+        XCTAssertEqual(
+            FastTranslator.resolveTarget(for: "fast translation", preferredTarget: "English").googleCode,
+            "zh-CN"
+        )
+        XCTAssertEqual(
+            FastTranslator.resolveTarget(for: "向量数据库", preferredTarget: "English").googleCode,
+            "en"
+        )
+        XCTAssertEqual(
+            FastTranslator.resolveTarget(for: "選択したテキストを翻訳します", preferredTarget: "日本語").googleCode,
+            "zh-CN"
+        )
+        XCTAssertEqual(
+            FastTranslator.resolveTarget(for: "vector database 向量", preferredTarget: "中文").googleCode,
+            "zh-CN"
+        )
+    }
+
+    func testFastTranslatorParsesGoogleAndVolcengineResponses() {
+        let googleAuto = Data(#"[["短暂的","en"]]"#.utf8)
+        XCTAssertEqual(FastTranslator.parseGoogleResponse(googleAuto), "短暂的")
+
+        let googleMulti = Data(#"[["第一句。","en"],["第二句。","en"]]"#.utf8)
+        XCTAssertEqual(FastTranslator.parseGoogleResponse(googleMulti), "第一句。第二句。")
+
+        let googlePlain = Data(#"["矢量数据库"]"#.utf8)
+        XCTAssertEqual(FastTranslator.parseGoogleResponse(googlePlain), "矢量数据库")
+
+        let googleHTML = Data("<html><body>Sorry...</body></html>".utf8)
+        XCTAssertNil(FastTranslator.parseGoogleResponse(googleHTML))
+
+        let volc = Data(#"{"translation":"短暂的","detected_language":"en","base_resp":{"status_code":0}}"#.utf8)
+        XCTAssertEqual(FastTranslator.parseVolcengineResponse(volc), "短暂的")
+
+        let volcEmpty = Data(#"{"translation":"   "}"#.utf8)
+        XCTAssertNil(FastTranslator.parseVolcengineResponse(volcEmpty))
+    }
+
+    func testExplainPromptForbidsToolCalls() {
+        let prompt = TextPolicy.systemPrompt(action: .explain, language: "中文")
+        XCTAssertTrue(prompt.contains("不要调用任何工具"))
+        XCTAssertTrue(TextPolicy.followUpDirective("举个例子").contains("不要调用任何工具"))
+    }
 }

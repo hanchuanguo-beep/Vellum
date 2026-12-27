@@ -7,7 +7,7 @@
 Vellum 是 macOS 原生划词阅读助手。核心流程是读取其他应用的选区，在光标附近显示工具栏，再通过用户选择的本机 CLI 完成翻译、解释和追问。
 
 - Bundle ID：`com.vellum.mac`
-- 当前版本：`0.5.0`
+- 当前版本：`0.6.0`
 - 仓库：`https://github.com/hanchuanguo-beep/Vellum`
 - 平台：macOS 13+
 
@@ -28,9 +28,10 @@ Vellum 是 macOS 原生划词阅读助手。核心流程是读取其他应用的
 | `SelectionReader.swift` | Accessibility 选区和上下文读取 |
 | `TextPolicy.swift` | 选区过滤、上下文窗口、剪贴板恢复、提示词 |
 | `Overlay.swift` | 工具栏和结果卡片窗口 |
-| `SessionModel.swift` | 会话、CLI/模型选择、流式状态、追问和朗读 |
-| `ChatClient.swift` | 调用当前 CLI 或 ACP 常驻会话 |
-| `AntigravityACP.swift` | Antigravity ACP 的常驻 JSON-RPC 会话 |
+| `SessionModel.swift` | 会话、快译路由、CLI/模型选择、流式状态、追问和朗读 |
+| `FastTranslator.swift` | 与大模型解耦的轻量快译（缓存、Apple 离线翻译、预热 HTTP/2 快译、本机词典兜底） |
+| `ChatClient.swift` | 调用当前 CLI 或 ACP 常驻会话（仅用于 AI 解释与追问） |
+| `AntigravityACP.swift` | Antigravity ACP 单进程常驻、待命会话预热与追问会话复用 |
 | `CommandCatalog.swift` | CLI 发现、模型候选、命令参数和输出解析 |
 | `Secrets.swift` | 本地安全配置读取 |
 
