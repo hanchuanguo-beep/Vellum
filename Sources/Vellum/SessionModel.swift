@@ -80,14 +80,6 @@ final class SessionModel: ObservableObject {
             commandID = preferred.id
             commandPath = path
         }
-        // The API stream is substantially faster for short reading questions.
-        // Migrate an existing install once when the vault already has a key.
-        // CLI providers remain available in Settings for users who prefer them.
-        if !defaults.bool(forKey: "vellum.fastAPI.v1"), VaultSecrets.deepSeekKey() != nil {
-            useCommand = false
-            defaults.set(true, forKey: "vellum.fastAPI.v1")
-            persist()
-        }
         refreshKeyStatus()
     }
 

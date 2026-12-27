@@ -22,14 +22,16 @@ final class AppRuntime: ObservableObject {
         guard !started else { return }
         started = true
         selection.start()
-        // Ask macOS for Accessibility access on first launch. Without this,
-        // global mouse/key monitors stay silent and the app appears idle.
-        if !AXIsProcessTrusted() {
-            promptAccessibility()
-        }
         // Opening the app from Finder should show a real window. The menu bar
         // item remains available, while the workbench makes the app discoverable.
         showSettings()
+        // Ask after the workbench is visible so the system prompt is not hidden
+        // behind a newly activated window.
+        if !AXIsProcessTrusted() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                promptAccessibility()
+            }
+        }
         if CommandLine.arguments.contains("--settings") {
             showSettings()
         }

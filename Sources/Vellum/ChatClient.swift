@@ -120,6 +120,13 @@ enum ChatClient {
             throw ChatFailure.command("没有找到可用的命令行工具。请先在设置里安装或选择正确的命令。")
         }
         let runner = CommandRunner()
+        if commandID == "agy" {
+            let stream = try await AntigravityACP.shared.prompt(prompt, executablePath: invocation.path)
+            for try await piece in stream {
+                continuation.yield(piece)
+            }
+            return
+        }
         let work = Task.detached(priority: .userInitiated) {
             try runner.run(path: invocation.path, arguments: invocation.arguments, stdin: invocation.stdin)
         }
